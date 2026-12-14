@@ -266,4 +266,8 @@ def estimate_sign_modules(
     for si, letter_poly in enumerate(shapes):
         safe_area = letter_poly.buffer(-max(0.0, wall_margin_mm), quad_segs=QUAD, join_style=2)
         if safe_area.is_empty:
-            per_letter[si] = {"modules":
+            placed_all.extend(letter_modules)
+        per_letter[si] = {
+            "modules": len(letter_modules),
+            "lenses": len(letter_modules) * lenses,
+        }
