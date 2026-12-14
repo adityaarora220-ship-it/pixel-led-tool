@@ -1,16 +1,5 @@
-"""Pixel placement engine.
-
-Zones
------
-OUTER  : one row of modules whose centres sit `wall_margin + module/2` inside the wall,
-         evenly spaced along every boundary ring (outer boundary AND counters), with a
-         module forced onto each sharp corner.
-INNER  : hex / grid / concentric fill inside the region that starts one module + gap
-         beyond the border row, so the two zones never touch.
-
-Then too-close pixels are removed (border has priority), pixels are ordered into
-wiring chains and split into ports.
-"""
+"""Pixel placement engine with module presets, per-letter counts,
+manual overrides, and custom sheet nesting."""
 from __future__ import annotations
 
 import math
@@ -19,26 +8,45 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import shapely
+from shapely import affinity
 from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
 from .params import Params
 
 XY = Tuple[float, float]
-QUAD = 16          # buffer round-join resolution
-MAX_PIXELS = 150_000   # safety limit against wrong units / tiny pitch
+QUAD = 16
+MAX_PIXELS = 150_000
 
 
-# ----------------------------------------------------------------------------- types
+def unit_to_mm(unit: str) -> float:
+    u = (unit or "mm").lower()
+    if u in ("in", "inch", "inches"):
+        return 25.4
+    if u in ("ft", "foot", "feet"):
+        return 304.8
+    if u == "cm":
+        return 10.0
+    if u == "m":
+        return 1000.0
+    return 1.0
+
+
 @dataclass
 class Pixel:
     x: float
     y: float
-    zone: str            # "outer" | "inner"
-    shape: int           # index of the letter / shape
+    zone: str            # "outer" | "inner" | "manual"
+    shape: int           # index of the letter / shape (0-based)
+    angle_deg: float = 0.0
+    w_mm: float = 12.0
+    h_mm: float = 12.0
+    lenses: int = 1
+    sheet: int = 1
+    manual: bool = False
     port: int = 0
-    idx: int = 0         # 1-based position inside its port chain
-    gidx: int = 0        # 1-based position in the whole export
+    idx: int = 0
+    gidx: int = 0
 
 
 @dataclass
@@ -55,8 +63,17 @@ class PortChain:
 @dataclass
 class Unit:
     pts: List[XY]
-    kind: str            # "row" | "ring"
+    kind: str
     order: float
+
+
+@dataclass
+class SheetInfo:
+    index: int
+    width_mm: float
+    height_mm: float
+    shape_indices: List[int]
+    used_area_mm2: float
 
 
 @dataclass
@@ -65,13 +82,14 @@ class Layout:
     log: List[str]
     stats: Dict
     shapes: List[Polygon]
+    per_letter: Dict[int, Dict[str, int]] = field(default_factory=dict)
+    sheets: List[SheetInfo] = field(default_factory=list)
 
     @property
     def pixels(self) -> List[Pixel]:
         return [px for c in self.chains for px in c.pixels]
 
 
-# ----------------------------------------------------------------------------- helpers
 def iter_polygons(g):
     if g is None or g.is_empty:
         return
@@ -85,14 +103,12 @@ def iter_polygons(g):
 def _center_point(poly: Polygon) -> XY:
     c = poly.centroid
     if poly.contains(c):
-        return (c.x, c.y)
+        return (float(c.x), float(c.y))
     r = poly.representative_point()
-    return (r.x, r.y)
+    return (float(r.x), float(r.y))
 
 
 class PointIndex:
-    """Spatial hash that rejects points closer than min_dist to an accepted one."""
-
     def __init__(self, min_dist: float):
         self.cell = max(min_dist, 1e-6)
         self.r2 = max(min_dist - 0.01, 0.0) ** 2
@@ -109,7 +125,6 @@ class PointIndex:
         return True
 
 
-# ----------------------------------------------------------------------------- ring sampling
 def _dedupe(pts: np.ndarray, eps=1e-6) -> np.ndarray:
     if len(pts) < 2:
         return pts
@@ -127,8 +142,6 @@ def _turning(pts: np.ndarray) -> np.ndarray:
 
 
 def _resample(seg: np.ndarray, pitch: float, min_pitch: float) -> List[XY]:
-    """Evenly place points along an open polyline (first point included, last excluded).
-    Spacing is as close to `pitch` as possible while every chord stays >= min_pitch."""
     d = np.hypot(*np.diff(seg, axis=0).T)
     cum = np.r_[0.0, np.cumsum(d)]
     L = float(cum[-1])
@@ -153,9 +166,6 @@ def _resample(seg: np.ndarray, pitch: float, min_pitch: float) -> List[XY]:
 
 def sample_ring(coords: Sequence[XY], pitch: float, min_pitch: float,
                 corner_angle: float = 0.0) -> List[XY]:
-    """Pixels around a closed ring, in ring order.  With corner_angle > 0 a pixel is put
-    on every vertex that turns by at least that angle and the stretches between corners
-    are spaced evenly."""
     pts = np.asarray(coords, dtype=float)
     if len(pts) > 1 and np.allclose(pts[0], pts[-1]):
         pts = pts[:-1]
@@ -166,7 +176,7 @@ def sample_ring(coords: Sequence[XY], pitch: float, min_pitch: float,
 
     corners = np.where(_turning(pts) >= corner_angle)[0] if corner_angle > 0 else np.array([], int)
     if len(corners) == 0:
-        start = int(np.lexsort((pts[:, 0], pts[:, 1]))[0])      # lowest, then left-most
+        start = int(np.lexsort((pts[:, 0], pts[:, 1]))[0])
         rolled = np.roll(pts, -start, axis=0)
         return _resample(np.vstack([rolled, rolled[:1]]), pitch, min_pitch)
 
@@ -181,13 +191,12 @@ def sample_ring(coords: Sequence[XY], pitch: float, min_pitch: float,
     return out
 
 
-# ----------------------------------------------------------------------------- zones
 def outer_rings_for_shape(poly: Polygon, c_o: float, pitch: float, min_c2c: float,
                           corner_angle: float) -> List[List[XY]]:
     region = poly.buffer(-c_o, quad_segs=QUAD, join_style="round")
     rings: List[List[XY]] = []
     for part in iter_polygons(region):
-        part = orient(part, 1.0)          # exterior CCW, holes CW -> consistent flow
+        part = orient(part, 1.0)
         for ring in [part.exterior, *part.interiors]:
             pts = sample_ring(list(ring.coords), pitch, min_c2c, corner_angle)
             if pts:
@@ -224,7 +233,6 @@ def lattice_units(region, pitch: float, pattern: str, angle_deg: float, anchor: 
         if len(m):
             units.append(Unit(list(zip(X[r][m].tolist(), Y[r][m].tolist())), "row", float(jj[r, 0])))
 
-    # guarantee at least one pixel in every separate island of the fill region
     if units:
         selx = np.array([p[0] for u_ in units for p in u_.pts])
         sely = np.array([p[1] for u_ in units for p in u_.pts])
@@ -258,7 +266,6 @@ def ring_units(poly: Polygon, c_i: float, pitch: float, min_c2c: float,
     return units
 
 
-# ----------------------------------------------------------------------------- ordering
 def order_nearest(points: List[XY], cur: XY) -> List[XY]:
     if not points:
         return []
@@ -309,7 +316,6 @@ def order_inner(units: List[Unit], pattern: str, mode: str, cur: XY) -> List[XY]
             if seg:
                 cur = seg[-1]
         return out
-    # serpentine over lattice rows
     rows = sorted(units, key=lambda u: u.order)
     cx, cy = cur
     cands = [
@@ -329,47 +335,210 @@ def order_inner(units: List[Unit], pattern: str, mode: str, cur: XY) -> List[XY]
     return out
 
 
-# ----------------------------------------------------------------------------- main
 def _split(seq: list, max_n: int) -> List[list]:
     if max_n and max_n > 0 and len(seq) > max_n:
         return [seq[i:i + max_n] for i in range(0, len(seq), max_n)]
     return [seq] if seq else []
 
 
-def generate(shapes: List[Polygon], p: Params) -> Layout:
+def _rect_angle(x: float, y: float, poly: Polygon, align: str) -> float:
+    if align == "horizontal":
+        return 0.0
+    if align == "vertical":
+        return 90.0
+    # Follow nearest exterior/interior boundary tangent
+    best_ang = 0.0
+    best_d2 = float("inf")
+    for ring in [poly.exterior, *poly.interiors]:
+        coords = list(ring.coords)
+        for a, b in zip(coords[:-1], coords[1:]):
+            mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+            d2 = (mx - x) ** 2 + (my - y) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+    return best_ang
+
+
+def _nest_shapes(shapes: List[Polygon], p: Params, log: List[str]) -> Tuple[List[Polygon], List[Dict], List[SheetInfo]]:
+    """Shelf packer for custom sheet width x height (in p.nest_unit)."""
+    scale = unit_to_mm(p.nest_unit)
+    sw = max(10.0, float(p.sheet_w) * scale)
+    sh = max(10.0, float(p.sheet_h) * scale)
+    margin = max(0.0, float(p.nest_margin))
+    gap = max(0.0, float(p.nest_gap))
+
+    usable_w = max(1.0, sw - 2 * margin)
+    usable_h = max(1.0, sh - 2 * margin)
+
+    # Sort tallest first for clean shelf packing
+    indexed = list(enumerate(shapes))
+    indexed.sort(key=lambda item: -(item[1].bounds[3] - item[1].bounds[1]))
+
+    sheets_rows = []  # each sheet: list of dicts {y0, h, cur_x, items: [(orig_idx, poly, dx, dy, rot_deg, sheet_no)]}
+    for orig_idx, poly in indexed:
+        minx, miny, maxx, maxy = poly.bounds
+        w, h = max(1e-3, maxx - minx), max(1e-3, maxy - miny)
+        placed = False
+
+        # Try existing sheets first
+        for s_idx, sh_info in enumerate(sheets_rows):
+            for row in sh_info["rows"]:
+                # Check normal orientation
+                if row["cur_x"] + w <= usable_w + 1e-6 and h <= row["h"] + 1e-6:
+                    nx = margin + row["cur_x"] - minx
+                    ny = margin + row["y0"] - miny
+                    row["cur_x"] += w + gap
+                    sh_info["items"].append((orig_idx, affinity.translate(poly, nx, ny), nx - minx, ny - miny, 0.0, s_idx + 1))
+                    placed = True
+                    break
+                # Check 90 deg rotated orientation
+                if p.nest_allow_rotate and row["cur_x"] + h <= usable_w + 1e-6 and w <= row["h"] + 1e-6:
+                    rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
+                    rminx, rminy, rmaxx, rmaxy = rot_p.bounds
+                    nx = margin + row["cur_x"] - rminx
+                    ny = margin + row["y0"] - rminy
+                    row["cur_x"] += h + gap
+                    sh_info["items"].append((orig_idx, affinity.translate(rot_p, nx, ny), nx - minx, ny - miny, 90.0, s_idx + 1))
+                    placed = True
+                    break
+            if placed:
+                break
+            # New shelf on current sheet
+            next_y = sh_info["used_h"]
+            if w <= usable_w + 1e-6 and next_y + h <= usable_h + 1e-6:
+                nx = margin - minx
+                ny = margin + next_y - miny
+                sh_info["rows"].append({"y0": next_y, "h": h, "cur_x": w + gap})
+                sh_info["used_h"] = next_y + h + gap
+                sh_info["items"].append((orig_idx, affinity.translate(poly, nx, ny), nx - minx, ny - miny, 0.0, s_idx + 1))
+                placed = True
+                break
+            if p.nest_allow_rotate and h <= usable_w + 1e-6 and next_y + w <= usable_h + 1e-6:
+                rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
+                rminx, rminy, rmaxx, rmaxy = rot_p.bounds
+                nx = margin - rminx
+                ny = margin + next_y - rminy
+                sh_info["rows"].append({"y0": next_y, "h": w, "cur_x": h + gap})
+                sh_info["used_h"] = next_y + w + gap
+                sh_info["items"].append((orig_idx, affinity.translate(rot_p, nx, ny), nx - minx, ny - miny, 90.0, s_idx + 1))
+                placed = True
+                break
+
+        if not placed:
+            s_idx = len(sheets_rows)
+            sh_info = {"rows": [], "used_h": 0.0, "items": []}
+            if w <= usable_w + 1e-6 and h <= usable_h + 1e-6:
+                nx = margin - minx
+                ny = margin - miny
+                sh_info["rows"].append({"y0": 0.0, "h": h, "cur_x": w + gap})
+                sh_info["used_h"] = h + gap
+                sh_info["items"].append((orig_idx, affinity.translate(poly, nx, ny), nx - minx, ny - miny, 0.0, s_idx + 1))
+            elif p.nest_allow_rotate and h <= usable_w + 1e-6 and w <= usable_h + 1e-6:
+                rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
+                rminx, rminy, rmaxx, rmaxy = rot_p.bounds
+                nx = margin - rminx
+                ny = margin - rminy
+                sh_info["rows"].append({"y0": 0.0, "h": w, "cur_x": h + gap})
+                sh_info["used_h"] = w + gap
+                sh_info["items"].append((orig_idx, affinity.translate(rot_p, nx, ny), nx - minx, ny - miny, 90.0, s_idx + 1))
+            else:
+                log.append(f"Warning: Shape {orig_idx + 1} is larger than sheet {p.sheet_w:g}x{p.sheet_h:g} {p.nest_unit}; placed on new sheet.")
+                nx = margin - minx
+                ny = margin - miny
+                sh_info["rows"].append({"y0": 0.0, "h": h, "cur_x": w + gap})
+                sh_info["used_h"] = h + gap
+                sh_info["items"].append((orig_idx, affinity.translate(poly, nx, ny), nx - minx, ny - miny, 0.0, s_idx + 1))
+            sheets_rows.append(sh_info)
+
+    # Offset sheets horizontally so each sheet is inspectable and exportable
+    out_polys: List[Optional[Polygon]] = [None] * len(shapes)
+    transforms: List[Dict] = [{} for _ in range(len(shapes))]
+    sheet_infos: List[SheetInfo] = []
+    sheet_stride = sw + max(100.0, gap * 4)
+
+    for s_idx, sh_info in enumerate(sheets_rows):
+        x_base = s_idx * sheet_stride
+        s_indices = []
+        used_area = 0.0
+        for orig_idx, p_shifted, dx, dy, rot_deg, sheet_no in sh_info["items"]:
+            final_p = affinity.translate(p_shifted, x_base, 0.0)
+            out_polys[orig_idx] = final_p
+            transforms[orig_idx] = {
+                "sheet": sheet_no,
+                "x_offset": x_base,
+                "dx": dx,
+                "dy": dy,
+                "rot_deg": rot_deg,
+                "orig_bounds": shapes[orig_idx].bounds,
+            }
+            s_indices.append(orig_idx)
+            used_area += final_p.area
+        sheet_infos.append(SheetInfo(
+            index=s_idx + 1,
+            width_mm=sw,
+            height_mm=sh,
+            shape_indices=sorted(s_indices),
+            used_area_mm2=used_area,
+        ))
+
+    log.append(f"Nested {len(shapes)} shape(s) across {len(sheet_infos)} sheet(s) [{p.sheet_w:g}x{p.sheet_h:g} {p.nest_unit}].")
+    return [g if g is not None else shapes[i] for i, g in enumerate(out_polys)], transforms, sheet_infos
+
+
+def generate(
+    shapes: List[Polygon],
+    p: Params,
+    manual_added: Optional[List[Dict]] = None,
+    manual_deleted: Optional[set] = None,
+    manual_moved: Optional[Dict[int, XY]] = None,
+) -> Layout:
+    p.apply_preset()
     log: List[str] = []
     shapes = sorted(shapes, key=lambda g: (g.centroid.x, g.centroid.y))
     if not shapes:
-        return Layout([], ["No shapes loaded."], {}, [])
+        return Layout([], ["No shapes loaded."], {}, [], {}, [])
 
-    d = float(p.module_dia)
-    min_c2c = d + max(0.0, p.min_gap)
-    o_pitch, i_pitch = float(p.outer_pitch), float(p.inner_pitch)
-    if o_pitch < min_c2c:
-        log.append(f"Border pitch raised {o_pitch:g} -> {min_c2c:g} mm (module + min gap).")
-        o_pitch = min_c2c
-    if i_pitch < min_c2c:
-        log.append(f"Fill pitch raised {i_pitch:g} -> {min_c2c:g} mm (module + min gap).")
-        i_pitch = min_c2c
-    lamp = p.lamp_dia if p.lamp_dia > 0 else d
-    if lamp > min_c2c + 1e-6:
-        log.append(f"Note: DXF circle dia {lamp:g} mm is larger than the minimum spacing "
-                   f"{min_c2c:g} mm - circles overlap in the drawing (use LedEdit 'fully accurate' import).")
+    manual_deleted = manual_deleted or set()
+    manual_moved = manual_moved or {}
+    manual_added = manual_added or []
 
-    c_o = p.wall_margin + d / 2
-    c_i = c_o + d + max(0.0, p.zone_gap)
+    sheets: List[SheetInfo] = []
+    transforms: List[Dict] = []
+    if p.nesting_enabled:
+        shapes, transforms, sheets = _nest_shapes(shapes, p, log)
+    else:
+        for si, g in enumerate(shapes):
+            sheets.append(SheetInfo(1, 0.0, 0.0, list(range(len(shapes))), sum(s.area for s in shapes))) if si == 0 else None
+            transforms.append({"sheet": 1, "x_offset": 0.0, "dx": 0.0, "dy": 0.0, "rot_deg": 0.0, "orig_bounds": g.bounds})
+        sheets = [SheetInfo(1, 0.0, 0.0, list(range(len(shapes))), sum(s.area for s in shapes))]
 
-    est = sum(g.length for g in shapes) / o_pitch + sum(g.area for g in shapes) / (0.8 * i_pitch ** 2)
+    # Effective footprint size for spacing / clearance
+    if p.module_preset == "round":
+        eff_size = float(p.module_dia)
+    else:
+        eff_size = max(float(p.module_w), float(p.module_h)) * 0.65
+
+    min_c2c = max(1.0, eff_size + max(0.0, p.min_gap))
+
+    # Apply count_delta to pitches (negative delta = tighter pitch = more modules)
+    pitch_factor = max(0.45, 1.0 - float(p.count_delta) * 0.05)
+    o_pitch = max(min_c2c, float(p.outer_pitch) * pitch_factor)
+    i_pitch = max(min_c2c, float(p.inner_pitch) * pitch_factor)
+
+    c_o = float(p.wall_margin) + eff_size / 2.0
+    c_i = c_o + eff_size + max(0.0, float(p.zone_gap))
+
+    est = sum(g.length for g in shapes) / max(1.0, o_pitch) + sum(g.area for g in shapes) / max(1.0, 0.8 * i_pitch ** 2)
     if est > MAX_PIXELS:
-        raise ValueError(f"About {est:,.0f} pixels would be generated (limit {MAX_PIXELS:,}). "
-                         f"Check 'Input units' and the pitch values.")
+        raise ValueError(f"About {est:,.0f} modules would be generated (limit {MAX_PIXELS:,}). Check units/pitch.")
+
     allb = np.array([s.bounds for s in shapes])
     anchor = (float(allb[:, 0].min()), float(allb[:, 1].min()))
 
     index = PointIndex(min_c2c)
     removed = {"outer": 0, "inner": 0}
 
-    # ---- outer (priority) ----------------------------------------------------
     outer_rings: List[List[List[XY]]] = []
     for si, g in enumerate(shapes):
         kept_rings: List[List[XY]] = []
@@ -385,12 +554,8 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
                         removed["outer"] += 1
                 if kept:
                     kept_rings.append(kept)
-            if not kept_rings:
-                log.append(f"Shape {si + 1}: no border pixels - strokes narrower than "
-                           f"{2 * c_o:.0f} mm (2 x (wall margin + module/2)).")
         outer_rings.append(kept_rings)
 
-    # ---- inner ---------------------------------------------------------------
     inner_units: List[List[Unit]] = []
     for si, g in enumerate(shapes):
         units: List[Unit] = []
@@ -409,15 +574,8 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
                         removed["inner"] += 1
                 u.pts = kept
             units = [u for u in units if u.pts]
-            if not units:
-                log.append(f"Shape {si + 1}: no fill pixels - strokes narrower than "
-                           f"{2 * c_i:.0f} mm for the current margins/gaps.")
         inner_units.append(units)
 
-    if removed["outer"] or removed["inner"]:
-        log.append(f"Removed too-close pixels: border {removed['outer']}, fill {removed['inner']}.")
-
-    # ---- order each zone, shape by shape ---------------------------------------
     cur_o = cur_i = (anchor[0], anchor[1])
     outer_pts: List[List[XY]] = []
     inner_pts: List[List[XY]] = []
@@ -431,43 +589,90 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
             cur_i = seq[-1]
         inner_pts.append(seq)
 
-    def px(zone, si, pts):
-        return [Pixel(x, y, zone, si) for x, y in pts]
+    def make_px(x: float, y: float, zone: str, si: int, manual: bool = False) -> Pixel:
+        ang = _rect_angle(x, y, shapes[si], p.rect_align) if p.module_preset != "round" else 0.0
+        sh_no = transforms[si]["sheet"] if si < len(transforms) else 1
+        return Pixel(
+            x=x, y=y, zone=zone, shape=si, angle_deg=ang,
+            w_mm=float(p.module_w), h_mm=float(p.module_h),
+            lenses=int(p.module_lenses), sheet=sh_no, manual=manual,
+        )
 
-    # ---- chains (before port split) --------------------------------------------
+    # Build ordered pixel list with auto-slot tracking for manual delete/move
+    auto_pixels: List[Pixel] = []
+    for zone, src in (("outer", outer_pts), ("inner", inner_pts)):
+        for si in range(len(shapes)):
+            for x, y in src[si]:
+                auto_pixels.append(make_px(x, y, zone, si, manual=False))
+
+    filtered_auto: List[Pixel] = []
+    for auto_idx, q in enumerate(auto_pixels):
+        if auto_idx in manual_deleted:
+            continue
+        if auto_idx in manual_moved:
+            nx, ny = manual_moved[auto_idx]
+            q.x, q.y = float(nx), float(ny)
+            q.manual = True
+            if p.module_preset != "round":
+                q.angle_deg = _rect_angle(q.x, q.y, shapes[q.shape], p.rect_align)
+        filtered_auto.append(q)
+
+    # Append manually added modules
+    for item in manual_added:
+        mx, my = float(item["x"]), float(item["y"])
+        si = int(item.get("shape", 0))
+        si = max(0, min(len(shapes) - 1, si))
+        sh_no = transforms[si]["sheet"] if si < len(transforms) else 1
+        ang = float(item.get("angle_deg", _rect_angle(mx, my, shapes[si], p.rect_align) if p.module_preset != "round" else 0.0))
+        filtered_auto.append(Pixel(
+            x=mx, y=my, zone="manual", shape=si, angle_deg=ang,
+            w_mm=float(p.module_w), h_mm=float(p.module_h),
+            lenses=int(p.module_lenses), sheet=sh_no, manual=True,
+        ))
+
+    # Re-group by zone & shape for port chains
+    by_zone_shape: Dict[Tuple[str, int], List[Pixel]] = {}
+    for q in filtered_auto:
+        by_zone_shape.setdefault((q.zone, q.shape), []).append(q)
+
     letter_scope = p.chain_scope == "letter"
-    specs: List[List[Pixel]] = []          # in port-number order
-    spec_zone: List[str] = []              # "outer" / "inner" / "linked"
+    specs: List[List[Pixel]] = []
+    spec_zone: List[str] = []
+    zones_present = ["outer", "inner", "manual"]
+
     if p.wiring == "linked":
         first, second = ("outer", "inner") if p.linked_order == "outer_first" else ("inner", "outer")
-        src = {"outer": outer_pts, "inner": inner_pts}
+        order_zones = [first, second, "manual"]
         if letter_scope:
             for si in range(len(shapes)):
-                s = px(first, si, src[first][si]) + px(second, si, src[second][si])
+                s = []
+                for zn in order_zones:
+                    s.extend(by_zone_shape.get((zn, si), []))
                 if s:
                     specs.append(s)
                     spec_zone.append("linked")
         else:
-            s = [q for si in range(len(shapes)) for q in px(first, si, src[first][si])]
-            s += [q for si in range(len(shapes)) for q in px(second, si, src[second][si])]
+            s = []
+            for zn in order_zones:
+                for si in range(len(shapes)):
+                    s.extend(by_zone_shape.get((zn, si), []))
             if s:
                 specs.append(s)
                 spec_zone.append("linked")
     else:
-        for zone, src in (("outer", outer_pts), ("inner", inner_pts)):
+        for zn in zones_present:
             if letter_scope:
                 for si in range(len(shapes)):
-                    s = px(zone, si, src[si])
+                    s = by_zone_shape.get((zn, si), [])
                     if s:
                         specs.append(s)
-                        spec_zone.append(zone)
+                        spec_zone.append(zn)
             else:
-                s = [q for si in range(len(shapes)) for q in px(zone, si, src[si])]
+                s = [q for si in range(len(shapes)) for q in by_zone_shape.get((zn, si), [])]
                 if s:
                     specs.append(s)
-                    spec_zone.append(zone)
+                    spec_zone.append(zn)
 
-    # ---- ports -----------------------------------------------------------------
     chains: List[PortChain] = []
     next_port = max(1, int(p.outer_first_port))
     inner_started = False
@@ -480,17 +685,18 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
             chains.append(PortChain(next_port, part))
             next_port += 1
 
-    # ---- numbering + labels + map offsets ----------------------------------------
     cents = [_center_point(g) for g in shapes]
     g_i = 0
     placed: List[XY] = []
     for ch in chains:
+        if not ch.pixels:
+            continue
         f = ch.pixels[0]
         vx, vy = f.x - cents[f.shape][0], f.y - cents[f.shape][1]
         n = math.hypot(vx, vy)
         vx, vy = (vx / n, vy / n) if n > 1e-9 else (-1.0, 0.0)
         lx, ly = f.x + vx * p.label_offset, f.y + vy * p.label_offset
-        for _ in range(12):                  # keep port labels from sitting on top of each other
+        for _ in range(12):
             if all(math.hypot(lx - ax, ly - ay) >= 3 * p.label_height for ax, ay in placed):
                 break
             lx, ly = lx + vx * 2 * p.label_height, ly + vy * 2 * p.label_height
@@ -502,20 +708,41 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
 
     if p.outer_map_dx or p.outer_map_dy:
         for ch in chains:
-            if ch.pixels[0].zone == "outer":
+            if ch.pixels and ch.pixels[0].zone == "outer" and ch.label_xy:
                 lx, ly = ch.label_xy
                 ch.label_xy = (lx + p.outer_map_dx, ly + p.outer_map_dy)
             for q in ch.pixels:
                 if q.zone == "outer":
                     q.x += p.outer_map_dx
                     q.y += p.outer_map_dy
-        log.append(f"Border zone shifted by ({p.outer_map_dx:g}, {p.outer_map_dy:g}) mm in the exported map.")
 
-    n_out = sum(1 for c in chains for q in c.pixels if q.zone == "outer")
-    n_in = sum(1 for c in chains for q in c.pixels if q.zone == "inner")
+    all_px = [q for c in chains for q in c.pixels]
+    per_letter: Dict[int, Dict[str, int]] = {}
+    for si in range(len(shapes)):
+        s_px = [q for q in all_px if q.shape == si]
+        n_o = sum(1 for q in s_px if q.zone == "outer")
+        n_i = sum(1 for q in s_px if q.zone == "inner")
+        n_m = sum(1 for q in s_px if q.zone == "manual")
+        tot_m = len(s_px)
+        tot_l = sum(q.lenses for q in s_px)
+        per_letter[si] = {"outer": n_o, "inner": n_i, "manual": n_m, "modules": tot_m, "lenses": tot_l}
+
+    n_out = sum(1 for q in all_px if q.zone == "outer")
+    n_in = sum(1 for q in all_px if q.zone == "inner")
+    n_man = sum(1 for q in all_px if q.zone == "manual")
+    total_lenses = sum(q.lenses for q in all_px)
+
     stats = {
-        "outer": n_out, "inner": n_in, "total": n_out + n_in,
-        "removed": removed, "ports": [(c.port, len(c.pixels), sorted(c.zones)) for c in chains],
-        "min_c2c": min_c2c, "c_outer": c_o, "c_inner": c_i,
+        "outer": n_out,
+        "inner": n_in,
+        "manual": n_man,
+        "total": len(all_px),
+        "lenses": total_lenses,
+        "removed": removed,
+        "ports": [(c.port, len(c.pixels), sorted(c.zones)) for c in chains],
+        "min_c2c": min_c2c,
+        "c_outer": c_o,
+        "c_inner": c_i,
+        "sheets_count": len(sheets),
     }
-    return Layout(chains, log, stats, shapes)
+    return Layout(chains, log, stats, shapes, per_letter=per_letter, sheets=sheets)
