@@ -1,851 +1,1220 @@
-"""Pixel LED placement engine + Standalone Sign Module Estimator + Laser Nesting."""
+#!/usr/bin/env python3
+"""Pixel LED Editor by Aditya Arora
+1. Pixel LED Layout (clean round LEDs, wiring, ports, Ctrl+Z undo)
+2. Sign Module Estimator (13x60, 50x50, 10x30 modules fitted inside normal letters + count)
+3. Laser Sheet Nesting (separate page to select letters & nest on custom sheets)
+"""
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+import argparse
+import copy
+import os
+import sys
+import traceback
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
 
-import numpy as np
-import shapely
-from shapely import affinity
-from shapely.geometry import Polygon, box
-from shapely.geometry.polygon import orient
-from shapely.ops import unary_union
+from shapely.geometry import Point
 
-from .params import MODULE_PRESETS, Params
+from pixelgen.dxf_export import export_all, export_laser_nest_dxf, export_sign_modules_dxf
+from pixelgen.geometry_io import load_shapes
+from pixelgen.layout import (
+    LaserNestResult,
+    ModuleEstimateResult,
+    estimate_sign_modules,
+    generate,
+    nest_selected_letters,
+)
+from pixelgen.params import FIELDS, MODULE_PRESETS, Params
 
-XY = Tuple[float, float]
-QUAD = 16
-MAX_PIXELS = 150_000
+APP_NAME = "Pixel LED Editor by Aditya Arora"
+SETTINGS_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "PixelLedEditorByAdityaArora"
+SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 
+OUTER_FILL, OUTER_EDGE, OUTER_WIRE = "#ff9c9c", "#b30000", "#e0a000"
+INNER_FILL, INNER_EDGE, INNER_WIRE = "#a8caff", "#0b3d91", "#2a9d3b"
+MANUAL_FILL, MANUAL_EDGE = "#ffd166", "#9c5700"
+SHAPE_FILL, SHAPE_EDGE, CANVAS_BG = "#eef1f5", "#7b8494", "#ffffff"
+MOD_FILL, MOD_EDGE = "#93c5fd", "#1d4ed8"
+LASER_FILL, LASER_EDGE, SHEET_EDGE = "#fde68a", "#b45309", "#1d4ed8"
 
-def unit_to_mm(unit: str) -> float:
-    u = (unit or "mm").lower()
-    if u in ("in", "inch", "inches"):
-        return 25.4
-    if u in ("ft", "foot", "feet"):
-        return 304.8
-    if u == "cm":
-        return 10.0
-    if u == "m":
-        return 1000.0
-    return 1.0
+LEDEDIT_HELP = """Workspace Guide - Pixel LED Editor by Aditya Arora
 
+1. Pixel LED Layout:
+   - Classic round pixel LEDs (border + fill), port numbering, wiring, and LedEdit DXF export.
+   - Manual Add / Move / Delete + Ctrl+Z Undo.
 
-@dataclass
-class Pixel:
-    x: float
-    y: float
-    zone: str            # "outer" | "inner" | "manual"
-    shape: int           # index of the letter / shape (0-based)
-    manual: bool = False
-    port: int = 0
-    idx: int = 0
-    gidx: int = 0
+2. Sign Module Estimator (Separate Tab):
+   - Choose 13x60 mm (3 Lenses), 50x50 mm (4 Lenses), or 10x30 mm (3 Lenses Mini Module).
+   - Places modules strictly inside normal letter walls and gives per-letter + total counts.
 
-
-@dataclass
-class PortChain:
-    port: int
-    pixels: List[Pixel]
-    label_xy: Optional[XY] = None
-
-    @property
-    def zones(self):
-        return {p.zone for p in self.pixels}
+3. Laser Sheet Nesting (Separate Tab):
+   - Select only the letters you want to cut and pack them onto custom sheets (mm / inches / ft).
+"""
 
 
-@dataclass
-class Unit:
-    pts: List[XY]
-    kind: str
-    order: float
+def load_last_params() -> Params:
+    try:
+        if SETTINGS_FILE.exists():
+            return Params.load(SETTINGS_FILE)
+    except Exception:
+        pass
+    return Params()
 
 
-@dataclass
-class PlacedModule:
-    x: float
-    y: float
-    w_mm: float
-    h_mm: float
-    angle_deg: float
-    lenses: int
-    shape: int
-    poly: Polygon
+def save_last_params(p: Params) -> None:
+    try:
+        SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+        p.save(SETTINGS_FILE)
+    except Exception:
+        pass
 
 
-@dataclass
-class ModuleEstimateResult:
-    preset_key: str
-    preset_label: str
-    w_mm: float
-    h_mm: float
-    lenses_per_module: int
-    modules: List[PlacedModule]
-    per_letter: Dict[int, Dict[str, int]]
-    log: List[str]
+def run_gui(params: Params, path: str | None) -> None:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
 
-    @property
-    def total_modules(self) -> int:
-        return len(self.modules)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
 
-    @property
-    def total_lenses(self) -> int:
-        return sum(m.lenses for m in self.modules)
+    class Tip:
+        def __init__(self, widget, text):
+            self.w, self.text, self.tw = widget, text, None
+            widget.bind("<Enter>", self.show, add="+")
+            widget.bind("<Leave>", self.hide, add="+")
 
+        def show(self, _e=None):
+            if self.tw or not self.text:
+                return
+            x, y = self.w.winfo_rootx() + 20, self.w.winfo_rooty() + self.w.winfo_height() + 4
+            self.tw = tk.Toplevel(self.w)
+            self.tw.wm_overrideredirect(True)
+            self.tw.wm_geometry(f"+{x}+{y}")
+            tk.Label(self.tw, text=self.text, justify="left", background="#ffffe0", relief="solid",
+                     borderwidth=1, wraplength=320, padx=4, pady=2).pack()
 
-@dataclass
-class NestedPart:
-    source_index: int
-    sheet: int
-    poly: Polygon
-    rot_deg: float = 0.0
+        def hide(self, _e=None):
+            if self.tw:
+                self.tw.destroy()
+                self.tw = None
 
+    class App(tk.Tk):
+        def __init__(self):
+            super().__init__()
+            self.title(APP_NAME)
+            self.geometry("1380x850")
+            self.minsize(1040, 640)
+            self.shapes = None
+            self.layout = None
+            self.mod_result: Optional[ModuleEstimateResult] = None
+            self.nest_result: Optional[LaserNestResult] = None
+            self.src_path: str | None = None
 
-@dataclass
-class LaserSheet:
-    index: int
-    width_mm: float
-    height_mm: float
-    parts: List[NestedPart] = field(default_factory=list)
+            self.k, self.ox, self.oy = 1.0, 0.0, 0.0
+            self.mk, self.mox, self.moy = 1.0, 0.0, 0.0
+            self.nk, self.nox, self.noy = 1.0, 0.0, 0.0
 
+            self._after = None
+            self._loading = False
+            self._pan_start = None
+            self._mod_pan_start = None
+            self._nest_pan_start = None
+            self._drag_auto_idx: Optional[int] = None
+            self._drag_added_idx: Optional[int] = None
+            self._count_delta = 0
 
-@dataclass
-class LaserNestResult:
-    sheets: List[LaserSheet]
-    skipped_indices: List[int]
-    log: List[str]
+            self.manual_added: List[Dict] = []
+            self.manual_deleted: Set[int] = set()
+            self.manual_moved: Dict[int, Tuple[float, float]] = {}
+            self._undo_stack: List[Dict] = []
 
+            self.letter_check_vars: Dict[int, tk.BooleanVar] = {}
+            self.vars, self.choice_to_value, self.value_to_choice = {}, {}, {}
 
-@dataclass
-class Layout:
-    chains: List[PortChain]
-    log: List[str]
-    stats: Dict
-    shapes: List[Polygon]
-    per_letter: Dict[int, Dict[str, int]] = field(default_factory=dict)
+            self._build_menu()
+            self._build_ui()
+            self.set_params(params)
 
-    @property
-    def pixels(self) -> List[Pixel]:
-        return [px for c in self.chains for px in c.pixels]
+            self.bind_all("<Control-z>", lambda e: self.undo())
+            self.bind_all("<Control-Z>", lambda e: self.undo())
+            self.bind("<F5>", lambda e: self.reload())
+            self.bind("<Control-o>", lambda e: self.open_file())
+            self.bind("<Control-e>", lambda e: self.do_export())
+            self.bind("f", lambda e: self._fit_active_view(redraw=True))
+            self.protocol("WM_DELETE_WINDOW", self.on_close)
 
+            if path:
+                self.after(150, lambda: self.open_file(path))
 
-def iter_polygons(g):
-    if g is None or g.is_empty:
-        return
-    if isinstance(g, Polygon):
-        yield g
-    elif hasattr(g, "geoms"):
-        for s in g.geoms:
-            yield from iter_polygons(s)
+        def _push_undo(self):
+            snap = {
+                "added": copy.deepcopy(self.manual_added),
+                "deleted": set(self.manual_deleted),
+                "moved": copy.deepcopy(self.manual_moved),
+                "delta": int(self._count_delta),
+            }
+            self._undo_stack.append(snap)
+            if len(self._undo_stack) > 60:
+                self._undo_stack.pop(0)
 
+        def undo(self):
+            if not self._undo_stack:
+                self.log("Nothing to undo.")
+                return
+            snap = self._undo_stack.pop()
+            self.manual_added = snap["added"]
+            self.manual_deleted = snap["deleted"]
+            self.manual_moved = snap["moved"]
+            self._count_delta = snap["delta"]
+            self.delta_lbl.config(text=f"{self._count_delta:+d}" if self._count_delta else "0")
+            self.log("Undid last action (Ctrl+Z).")
+            if self.shapes:
+                self.regenerate()
 
-def _center_point(poly: Polygon) -> XY:
-    c = poly.centroid
-    if poly.contains(c):
-        return (float(c.x), float(c.y))
-    r = poly.representative_point()
-    return (float(r.x), float(r.y))
+        def _build_menu(self):
+            m = tk.Menu(self)
+            fm = tk.Menu(m, tearoff=0)
+            fm.add_command(label="Open DXF...   Ctrl+O", command=self.open_file)
+            fm.add_command(label="Reload   F5", command=self.reload)
+            fm.add_command(label="Export LedEdit DXF...   Ctrl+E", command=self.do_export)
+            fm.add_separator()
+            fm.add_command(label="Undo   Ctrl+Z", command=self.undo)
+            fm.add_separator()
+            fm.add_command(label="Save preset...", command=self.save_preset)
+            fm.add_command(label="Load preset...", command=self.load_preset)
+            fm.add_separator()
+            fm.add_command(label="Exit", command=self.on_close)
+            m.add_cascade(label="File", menu=fm)
+            hm = tk.Menu(m, tearoff=0)
+            hm.add_command(label="Workspace Guide", command=lambda: messagebox.showinfo(APP_NAME, LEDEDIT_HELP))
+            m.add_cascade(label="Help", menu=hm)
+            self.config(menu=m)
 
+        def _build_ui(self):
+            top = ttk.Frame(self, padding=(6, 4))
+            top.pack(side="top", fill="x")
+            ttk.Button(top, text="Open DXF...", command=self.open_file).pack(side="left")
+            ttk.Button(top, text="Reload (F5)", command=self.reload).pack(side="left", padx=(4, 0))
+            ttk.Button(top, text="Undo (Ctrl+Z)", command=self.undo).pack(side="left", padx=(10, 0))
+            ttk.Button(top, text="Fit View (F)", command=lambda: self._fit_active_view(redraw=True)).pack(side="right")
 
-class PointIndex:
-    def __init__(self, min_dist: float):
-        self.cell = max(min_dist, 1e-6)
-        self.r2 = max(min_dist - 0.01, 0.0) ** 2
-        self.cells: Dict[Tuple[int, int], List[XY]] = {}
+            self.page_nb = ttk.Notebook(self)
+            self.page_nb.pack(side="top", fill="both", expand=True)
+            self.page_nb.bind("<<NotebookTabChanged>>", lambda e: self._fit_active_view(redraw=True))
 
-    def try_add(self, x: float, y: float) -> bool:
-        kx, ky = int(math.floor(x / self.cell)), int(math.floor(y / self.cell))
-        for i in (kx - 1, kx, kx + 1):
-            for j in (ky - 1, ky, ky + 1):
-                for px, py in self.cells.get((i, j), ()):
-                    if (px - x) ** 2 + (py - y) ** 2 < self.r2:
-                        return False
-        self.cells.setdefault((kx, ky), []).append((x, y))
-        return True
+            self._build_led_page()
+            self._build_module_estimator_page()
+            self._build_laser_nesting_page()
 
+            bottom = ttk.Frame(self, padding=(6, 2))
+            bottom.pack(side="bottom", fill="x")
+            self.stats_var = tk.StringVar(value="Open a DXF with closed letter outlines to start.")
+            ttk.Label(bottom, textvariable=self.stats_var, font=("TkDefaultFont", 10, "bold")).pack(side="top", anchor="w")
+            self.coord_var = tk.StringVar()
+            ttk.Label(bottom, textvariable=self.coord_var, foreground="#666").pack(side="top", anchor="e")
+            lf = ttk.Frame(bottom)
+            lf.pack(side="top", fill="x")
+            self.logbox = tk.Text(lf, height=5, wrap="word", state="disabled", background="#fafafa")
+            sb = ttk.Scrollbar(lf, command=self.logbox.yview)
+            self.logbox.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            self.logbox.pack(side="left", fill="x", expand=True)
 
-def _dedupe(pts: np.ndarray, eps=1e-6) -> np.ndarray:
-    if len(pts) < 2:
-        return pts
-    d = np.hypot(*np.diff(pts, axis=0).T)
-    return pts[np.r_[True, d > eps]]
+        def _build_led_page(self):
+            led_tab = ttk.Frame(self.page_nb)
+            self.page_nb.add(led_tab, text="1. Pixel LED Layout")
 
+            bar = ttk.Frame(led_tab, padding=(6, 3))
+            bar.pack(side="top", fill="x")
+            ttk.Button(bar, text="Generate LEDs", command=self.regenerate).pack(side="left")
+            ttk.Button(bar, text="Export LedEdit DXF...", command=self.do_export).pack(side="left", padx=(4, 0))
 
-def _turning(pts: np.ndarray) -> np.ndarray:
-    v1 = pts - np.roll(pts, 1, axis=0)
-    v2 = np.roll(pts, -1, axis=0) - pts
-    a1 = np.arctan2(v1[:, 1], v1[:, 0])
-    a2 = np.arctan2(v2[:, 1], v2[:, 0])
-    d = (a2 - a1 + np.pi) % (2 * np.pi) - np.pi
-    return np.abs(np.degrees(d))
+            ttk.Label(bar, text="Edit:").pack(side="left", padx=(12, 2))
+            self.mode_var = tk.StringVar(value="auto")
+            mode_cb = ttk.Combobox(bar, textvariable=self.mode_var, width=9, state="readonly",
+                                   values=("auto", "add", "move", "delete"))
+            mode_cb.pack(side="left")
+            mode_cb.bind("<<ComboboxSelected>>", lambda e: self._update_hint())
 
+            ttk.Label(bar, text="Count:").pack(side="left", padx=(10, 2))
+            ttk.Button(bar, text="-", width=2, command=lambda: self._adjust_count(-1)).pack(side="left")
+            self.delta_lbl = ttk.Label(bar, text="0", width=4, anchor="center")
+            self.delta_lbl.pack(side="left")
+            ttk.Button(bar, text="+", width=2, command=lambda: self._adjust_count(+1)).pack(side="left")
+            ttk.Button(bar, text="Reset Manual", command=self.reset_manual).pack(side="left", padx=(6, 0))
 
-def _resample(seg: np.ndarray, pitch: float, min_pitch: float) -> List[XY]:
-    d = np.hypot(*np.diff(seg, axis=0).T)
-    cum = np.r_[0.0, np.cumsum(d)]
-    L = float(cum[-1])
-    if L < 1e-9:
-        return [(float(seg[0, 0]), float(seg[0, 1]))]
-    lo = max(1, int(L // pitch))
-    hi = lo + 1
-    n = lo if abs(L / lo - pitch) <= abs(L / hi - pitch) else hi
-    while True:
-        s = np.arange(n) * (L / n)
-        xs = np.interp(s, cum, seg[:, 0])
-        ys = np.interp(s, cum, seg[:, 1])
-        if n == 1:
-            break
-        px = np.r_[xs, seg[-1, 0]]
-        py = np.r_[ys, seg[-1, 1]]
-        if np.hypot(np.diff(px), np.diff(py)).min() >= min_pitch - 0.01:
-            break
-        n -= 1
-    return list(zip(xs.tolist(), ys.tolist()))
+            self.auto_var = tk.BooleanVar(value=True)
+            self.num_var = tk.BooleanVar(value=False)
+            self.wire_var = tk.BooleanVar(value=True)
+            self.outline_var = tk.BooleanVar(value=True)
+            for text, var in (("Auto-update", self.auto_var), ("Numbers", self.num_var),
+                              ("Wiring", self.wire_var), ("Letters", self.outline_var)):
+                ttk.Checkbutton(bar, text=text, variable=var,
+                                command=lambda: self.redraw()).pack(side="left", padx=(10 if text == "Auto-update" else 4, 0))
 
+            body = ttk.PanedWindow(led_tab, orient="horizontal")
+            body.pack(fill="both", expand=True)
 
-def sample_ring(coords: Sequence[XY], pitch: float, min_pitch: float,
-                corner_angle: float = 0.0) -> List[XY]:
-    pts = np.asarray(coords, dtype=float)
-    if len(pts) > 1 and np.allclose(pts[0], pts[-1]):
-        pts = pts[:-1]
-    pts = _dedupe(pts)
-    n = len(pts)
-    if n < 3:
-        return [(float(pts[0, 0]), float(pts[0, 1]))] if n else []
+            left = ttk.Frame(body, width=370)
+            body.add(left, weight=0)
+            self.nb = ttk.Notebook(left)
+            self.nb.pack(side="top", fill="both", expand=True)
+            tabs = {}
+            for f in FIELDS:
+                if f.tab not in tabs:
+                    fr = ttk.Frame(self.nb, padding=8)
+                    fr.columnconfigure(1, weight=1)
+                    self.nb.add(fr, text=f.tab)
+                    tabs[f.tab] = [fr, 0]
+                fr, row = tabs[f.tab]
+                self._add_field(fr, row, f)
+                tabs[f.tab][1] += 1
 
-    corners = np.where(_turning(pts) >= corner_angle)[0] if corner_angle > 0 else np.array([], int)
-    if len(corners) == 0:
-        start = int(np.lexsort((pts[:, 0], pts[:, 1]))[0])
-        rolled = np.roll(pts, -start, axis=0)
-        return _resample(np.vstack([rolled, rolled[:1]]), pitch, min_pitch)
+            lf_letters = ttk.LabelFrame(left, text="Per-Letter Pixel LED Count", padding=6)
+            lf_letters.pack(side="bottom", fill="x", padx=6, pady=4)
+            self.letter_box = tk.Text(lf_letters, height=5, wrap="word", state="disabled", background="#fdfdfd")
+            self.letter_box.pack(fill="x")
 
-    c0 = int(corners[0])
-    rolled = np.roll(pts, -c0, axis=0)
-    cidx = sorted(int((c - c0) % n) for c in corners)
-    bounds = cidx + [n]
-    out: List[XY] = []
-    for a, b in zip(bounds[:-1], bounds[1:]):
-        seg = rolled[a:b + 1] if b < n else np.vstack([rolled[a:], rolled[:1]])
-        out.extend(_resample(seg, pitch, min_pitch))
-    return out
+            self.hint_var = tk.StringVar()
+            ttk.Label(left, textvariable=self.hint_var, wraplength=350, foreground="#333",
+                      justify="left").pack(side="bottom", fill="x", padx=6, pady=2)
 
+            right = ttk.Frame(body)
+            body.add(right, weight=1)
+            self.canvas = tk.Canvas(right, bg=CANVAS_BG, highlightthickness=0)
+            self.canvas.pack(fill="both", expand=True)
+            self.canvas.bind("<ButtonPress-1>", self._press)
+            self.canvas.bind("<B1-Motion>", self._drag_move)
+            self.canvas.bind("<ButtonRelease-1>", self._release_1)
+            self.canvas.bind("<ButtonPress-3>", self._right_click)
+            self.canvas.bind("<MouseWheel>", self._wheel)
+            self.canvas.bind("<Button-4>", lambda e: self._zoom_canvas("led", e, 1.2))
+            self.canvas.bind("<Button-5>", lambda e: self._zoom_canvas("led", e, 1 / 1.2))
+            self.canvas.bind("<Motion>", self._motion)
+            self.canvas.bind("<Double-Button-1>", lambda e: self.fit_view(redraw=True))
 
-# ----------------------------------------------------------------------------- Standalone Sign Module Placement
-def _make_rect_poly(cx: float, cy: float, w: float, h: float, ang_deg: float) -> Polygon:
-    rect = box(-w * 0.5, -h * 0.5, w * 0.5, h * 0.5)
-    if abs(ang_deg) > 1e-6:
-        rect = affinity.rotate(rect, ang_deg, origin=(0.0, 0.0))
-    return affinity.translate(rect, cx, cy)
+        def _build_module_estimator_page(self):
+            mod_tab = ttk.Frame(self.page_nb)
+            self.page_nb.add(mod_tab, text="2. Sign Module Count (Separate)")
 
+            body = ttk.PanedWindow(mod_tab, orient="horizontal")
+            body.pack(fill="both", expand=True)
 
-def estimate_sign_modules(
-    shapes: List[Polygon],
-    preset_key: str,
-    wall_margin_mm: float = 4.0,
-    module_gap_mm: float = 8.0,
-    row_gap_mm: float = 10.0,
-    orientation: str = "auto",   # auto | horizontal | vertical
-) -> ModuleEstimateResult:
-    """Accurate polygon-contained placement of rectangular LED sign modules (13x60, 50x50, 10x30)
-    inside normal channel letters, without any overlap or wall protrusion."""
-    pr = MODULE_PRESETS.get(preset_key, MODULE_PRESETS["m13x60"])
-    w_mm = float(pr["w"])
-    h_mm = float(pr["h"])
-    lenses = int(pr["lenses"])
-    label = str(pr["label"])
+            panel = ttk.Frame(body, width=370, padding=8)
+            body.add(panel, weight=0)
 
-    shapes = sorted(shapes, key=lambda g: (g.centroid.x, g.centroid.y))
-    placed_all: List[PlacedModule] = []
-    per_letter: Dict[int, Dict[str, int]] = {}
-    log: List[str] = []
+            ttk.Label(panel, text="Sign Module Placement & Count", font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+            ttk.Label(panel, text="Fits rectangular modules strictly inside normal letters and gives exact module & lens counts.",
+                      wraplength=345, foreground="#444").pack(anchor="w", pady=(2, 8))
 
-    short_side = min(w_mm, h_mm)
-    long_side = max(w_mm, h_mm)
-    step_along = long_side + max(0.0, module_gap_mm)
-    step_across = short_side + max(0.0, row_gap_mm)
+            sf = ttk.LabelFrame(panel, text="Module Settings", padding=8)
+            sf.pack(fill="x", pady=(0, 8))
+            sf.columnconfigure(1, weight=1)
 
-    for si, letter_poly in enumerate(shapes):
-        safe_area = letter_poly.buffer(-max(0.0, wall_margin_mm), quad_segs=QUAD, join_style="mitre")
-        if safe_area.is_empty:
-            per_letter[si] = {"modules": 0, "lenses": 0}
-            log.append(f"Letter {si + 1}: stroke too narrow for {w_mm:g}x{h_mm:g} mm module with {wall_margin_mm:g} mm margin.")
-            continue
+            ttk.Label(sf, text="Module Size:").grid(row=0, column=0, sticky="w", pady=3)
+            self.mod_preset_var = tk.StringVar(value="13x60 mm (3 Lenses)")
+            self._mod_label_to_key = {v["label"]: k for k, v in MODULE_PRESETS.items()}
+            cb_mod = ttk.Combobox(sf, textvariable=self.mod_preset_var,
+                                  values=[v["label"] for v in MODULE_PRESETS.values()],
+                                  state="readonly", width=24)
+            cb_mod.grid(row=0, column=1, sticky="ew", pady=3)
+            cb_mod.bind("<<ComboboxSelected>>", lambda e: self.run_module_estimator())
 
-        letter_modules: List[PlacedModule] = []
-        occupied_polys: List[Polygon] = []
+            ttk.Label(sf, text="Orientation:").grid(row=1, column=0, sticky="w", pady=3)
+            self.mod_orient_var = tk.StringVar(value="auto")
+            cb_ori = ttk.Combobox(sf, textvariable=self.mod_orient_var,
+                                  values=("auto", "horizontal", "vertical"),
+                                  state="readonly", width=16)
+            cb_ori.grid(row=1, column=1, sticky="ew", pady=3)
+            cb_ori.bind("<<ComboboxSelected>>", lambda e: self.run_module_estimator())
 
-        def try_place(cx: float, cy: float, ang_deg: float) -> bool:
-            cand = _make_rect_poly(cx, cy, w_mm, h_mm, ang_deg)
-            if not safe_area.covers(cand):
-                return False
-            # Ensure clearance gap from already placed modules in this letter
-            padded = cand.buffer(max(0.0, min(module_gap_mm, row_gap_mm) * 0.45), join_style="mitre")
-            for prev in occupied_polys:
-                if padded.intersects(prev):
-                    return False
-            occupied_polys.append(cand)
-            letter_modules.append(
-                PlacedModule(
-                    x=cx, y=cy, w_mm=w_mm, h_mm=h_mm,
-                    angle_deg=ang_deg, lenses=lenses, shape=si, poly=cand,
-                )
+            ttk.Label(sf, text="Wall Margin (mm):").grid(row=2, column=0, sticky="w", pady=3)
+            self.mod_margin_var = tk.StringVar(value="3")
+            ttk.Entry(sf, textvariable=self.mod_margin_var, width=12).grid(row=2, column=1, sticky="ew", pady=3)
+
+            ttk.Label(sf, text="Module Gap (mm):").grid(row=3, column=0, sticky="w", pady=3)
+            self.mod_gap_var = tk.StringVar(value="8")
+            ttk.Entry(sf, textvariable=self.mod_gap_var, width=12).grid(row=3, column=1, sticky="ew", pady=3)
+
+            ttk.Label(sf, text="Row Gap (mm):").grid(row=4, column=0, sticky="w", pady=3)
+            self.mod_rowgap_var = tk.StringVar(value="10")
+            ttk.Entry(sf, textvariable=self.mod_rowgap_var, width=12).grid(row=4, column=1, sticky="ew", pady=3)
+
+            btn_row = ttk.Frame(panel)
+            btn_row.pack(fill="x", pady=(0, 8))
+            ttk.Button(btn_row, text="Calculate Module Count", command=self.run_module_estimator).pack(side="left", fill="x", expand=True)
+            ttk.Button(btn_row, text="Export DXF...", command=self.export_module_estimator).pack(side="left", padx=(6, 0))
+
+            cf = ttk.LabelFrame(panel, text="Module & Lens Count Breakdown", padding=6)
+            cf.pack(fill="both", expand=True)
+            self.mod_summary_var = tk.StringVar(value="Total: 0 modules | 0 lenses")
+            ttk.Label(cf, textvariable=self.mod_summary_var, font=("TkDefaultFont", 10, "bold"),
+                      foreground="#1d4ed8").pack(anchor="w", pady=(0, 4))
+            self.mod_count_box = tk.Text(cf, height=12, wrap="word", state="disabled", background="#fdfdfd")
+            self.mod_count_box.pack(fill="both", expand=True)
+
+            right = ttk.Frame(body)
+            body.add(right, weight=1)
+            self.mod_canvas = tk.Canvas(right, bg=CANVAS_BG, highlightthickness=0)
+            self.mod_canvas.pack(fill="both", expand=True)
+            self.mod_canvas.bind("<ButtonPress-1>", lambda e: setattr(self, "_mod_pan_start", (e.x, e.y)))
+            self.mod_canvas.bind("<B1-Motion>", self._mod_drag)
+            self.mod_canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_mod_pan_start", None))
+            self.mod_canvas.bind("<MouseWheel>", lambda e: self._zoom_canvas("mod", e, 1.2 ** (e.delta / 120.0)))
+            self.mod_canvas.bind("<Button-4>", lambda e: self._zoom_canvas("mod", e, 1.2))
+            self.mod_canvas.bind("<Button-5>", lambda e: self._zoom_canvas("mod", e, 1 / 1.2))
+            self.mod_canvas.bind("<Double-Button-1>", lambda e: self.fit_mod_view(redraw=True))
+
+        def _build_laser_nesting_page(self):
+            nest_tab = ttk.Frame(self.page_nb)
+            self.page_nb.add(nest_tab, text="3. Laser Sheet Nesting (Separate)")
+
+            body = ttk.PanedWindow(nest_tab, orient="horizontal")
+            body.pack(fill="both", expand=True)
+
+            panel = ttk.Frame(body, width=370, padding=8)
+            body.add(panel, weight=0)
+
+            ttk.Label(panel, text="Laser Cutting Sheet Nesting", font=("TkDefaultFont", 11, "bold")).pack(anchor="w")
+            ttk.Label(panel, text="Select only the letters you want to laser-cut, set sheet size, and nest.",
+                      wraplength=345, foreground="#444").pack(anchor="w", pady=(2, 8))
+
+            sf = ttk.LabelFrame(panel, text="Custom Sheet Size & Spacing", padding=8)
+            sf.pack(fill="x", pady=(0, 8))
+            sf.columnconfigure(1, weight=1)
+
+            ttk.Label(sf, text="Unit:").grid(row=0, column=0, sticky="w", pady=2)
+            self.nest_unit_var = tk.StringVar(value="ft")
+            ttk.Combobox(sf, textvariable=self.nest_unit_var, values=("mm", "inches", "ft"),
+                         state="readonly", width=12).grid(row=0, column=1, sticky="ew", pady=2)
+
+            ttk.Label(sf, text="Sheet Width:").grid(row=1, column=0, sticky="w", pady=2)
+            self.nest_w_var = tk.StringVar(value="8")
+            ttk.Entry(sf, textvariable=self.nest_w_var, width=12).grid(row=1, column=1, sticky="ew", pady=2)
+
+            ttk.Label(sf, text="Sheet Height:").grid(row=2, column=0, sticky="w", pady=2)
+            self.nest_h_var = tk.StringVar(value="4")
+            ttk.Entry(sf, textvariable=self.nest_h_var, width=12).grid(row=2, column=1, sticky="ew", pady=2)
+
+            ttk.Label(sf, text="Edge Margin (mm):").grid(row=3, column=0, sticky="w", pady=2)
+            self.nest_margin_var = tk.StringVar(value="15")
+            ttk.Entry(sf, textvariable=self.nest_margin_var, width=12).grid(row=3, column=1, sticky="ew", pady=2)
+
+            ttk.Label(sf, text="Letter Gap (mm):").grid(row=4, column=0, sticky="w", pady=2)
+            self.nest_gap_var = tk.StringVar(value="10")
+            ttk.Entry(sf, textvariable=self.nest_gap_var, width=12).grid(row=4, column=1, sticky="ew", pady=2)
+
+            self.nest_rot_var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(sf, text="Allow 90° rotation", variable=self.nest_rot_var).grid(
+                row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+            lf = ttk.LabelFrame(panel, text="Select Letters to Nest", padding=6)
+            lf.pack(fill="both", expand=True, pady=(0, 8))
+
+            btn_row = ttk.Frame(lf)
+            btn_row.pack(fill="x", pady=(0, 4))
+            ttk.Button(btn_row, text="Select All", command=self._select_all_letters).pack(side="left")
+            ttk.Button(btn_row, text="Clear All", command=self._clear_all_letters).pack(side="left", padx=(4, 0))
+
+            self.letters_scroll_canvas = tk.Canvas(lf, height=180, highlightthickness=0)
+            sb = ttk.Scrollbar(lf, orient="vertical", command=self.letters_scroll_canvas.yview)
+            self.letters_checks_frame = ttk.Frame(self.letters_scroll_canvas)
+            self.letters_checks_frame.bind(
+                "<Configure>",
+                lambda e: self.letters_scroll_canvas.configure(scrollregion=self.letters_scroll_canvas.bbox("all")),
             )
-            return True
+            self.letters_scroll_canvas.create_window((0, 0), window=self.letters_checks_frame, anchor="nw")
+            self.letters_scroll_canvas.configure(yscrollcommand=sb.set)
+            self.letters_scroll_canvas.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
 
-        # Pass 1: Trace concentric spine/offset rings inside the letter stroke
-        # so modules naturally follow straight bars, diagonals, and curves.
-        max_rings = 25
-        for k in range(max_rings):
-            inset = short_side * 0.5 + k * step_across
-            ring_zone = safe_area.buffer(-inset, quad_segs=QUAD, join_style="round")
-            if ring_zone.is_empty:
-                break
-            for part in iter_polygons(ring_zone):
-                part = orient(part, 1.0)
-                rings = [part.exterior, *part.interiors]
-                for ring in rings:
-                    coords = list(ring.coords)
-                    if len(coords) < 2:
+            act_row = ttk.Frame(panel)
+            act_row.pack(fill="x")
+            ttk.Button(act_row, text="Nest Selected Letters", command=self.run_laser_nesting).pack(side="left", fill="x", expand=True)
+            ttk.Button(act_row, text="Export Nest DXF...", command=self.export_laser_nesting).pack(side="left", padx=(6, 0))
+
+            right = ttk.Frame(body)
+            body.add(right, weight=1)
+            self.nest_canvas = tk.Canvas(right, bg=CANVAS_BG, highlightthickness=0)
+            self.nest_canvas.pack(fill="both", expand=True)
+            self.nest_canvas.bind("<ButtonPress-1>", lambda e: setattr(self, "_nest_pan_start", (e.x, e.y)))
+            self.nest_canvas.bind("<B1-Motion>", self._nest_drag)
+            self.nest_canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_nest_pan_start", None))
+            self.nest_canvas.bind("<MouseWheel>", lambda e: self._zoom_canvas("nest", e, 1.2 ** (e.delta / 120.0)))
+            self.nest_canvas.bind("<Button-4>", lambda e: self._zoom_canvas("nest", e, 1.2))
+            self.nest_canvas.bind("<Button-5>", lambda e: self._zoom_canvas("nest", e, 1 / 1.2))
+            self.nest_canvas.bind("<Double-Button-1>", lambda e: self.fit_nest_view(redraw=True))
+
+        def run_module_estimator(self):
+            if not self.shapes or not self.shapes.polys:
+                messagebox.showwarning(APP_NAME, "Open a DXF file first.")
+                return
+            key = self._mod_label_to_key.get(self.mod_preset_var.get(), "m13x60")
+            try:
+                margin = float(self.mod_margin_var.get())
+                gap = float(self.mod_gap_var.get())
+                rowgap = float(self.mod_rowgap_var.get())
+            except ValueError:
+                messagebox.showerror(APP_NAME, "Enter valid numbers for margin and gaps.")
+                return
+            ori = self.mod_orient_var.get()
+            self.mod_result = estimate_sign_modules(
+                self.shapes.polys, preset_key=key,
+                wall_margin_mm=margin, module_gap_mm=gap, row_gap_mm=rowgap, orientation=ori,
+            )
+            self.mod_summary_var.set(
+                f"Total: {self.mod_result.total_modules} modules  |  {self.mod_result.total_lenses} lenses"
+            )
+            self.mod_count_box.configure(state="normal")
+            self.mod_count_box.delete("1.0", "end")
+            lines = []
+            for si in sorted(self.mod_result.per_letter.keys()):
+                d = self.mod_result.per_letter[si]
+                lines.append(f"Letter {si + 1}:  {d['modules']} modules   ({d['lenses']} lenses)")
+            self.mod_count_box.insert("end", "\n".join(lines))
+            self.mod_count_box.configure(state="disabled")
+            for line in self.mod_result.log:
+                self.log(line)
+            self.fit_mod_view(redraw=True)
+
+        def export_module_estimator(self):
+            if not self.mod_result:
+                self.run_module_estimator()
+            if not self.mod_result or not self.shapes:
+                return
+            p = self.collect_params() or Params()
+            stem = (Path(self.src_path).stem if self.src_path else "letters") + "_MODULES"
+            out = filedialog.asksaveasfilename(
+                title="Export Module Layout DXF",
+                defaultextension=".dxf",
+                initialfile=stem + ".dxf",
+                filetypes=[("DXF drawing", "*.dxf")],
+            )
+            if not out:
+                return
+            written = export_sign_modules_dxf(out, self.shapes.polys, self.mod_result, p.export_unit, p.dxf_version)
+            self.log(f"Exported Sign Module DXF ({p.export_unit}): {written}")
+            messagebox.showinfo(APP_NAME, f"Sign Module DXF saved to:\n{written}")
+
+        def _refresh_letter_selector(self):
+            for child in self.letters_checks_frame.winfo_children():
+                child.destroy()
+            self.letter_check_vars.clear()
+            if not self.shapes or not self.shapes.polys:
+                ttk.Label(self.letters_checks_frame, text="Open a DXF to select letters.").pack(anchor="w")
+                return
+            for idx, poly in enumerate(self.shapes.polys):
+                b = poly.bounds
+                w_mm, h_mm = b[2] - b[0], b[3] - b[1]
+                var = tk.BooleanVar(value=True)
+                self.letter_check_vars[idx] = var
+                ttk.Checkbutton(
+                    self.letters_checks_frame,
+                    text=f"Letter {idx + 1}  ({w_mm:.0f} x {h_mm:.0f} mm)",
+                    variable=var,
+                ).pack(anchor="w", pady=1)
+
+        def _select_all_letters(self):
+            for var in self.letter_check_vars.values():
+                var.set(True)
+
+        def _clear_all_letters(self):
+            for var in self.letter_check_vars.values():
+                var.set(False)
+
+        def run_laser_nesting(self):
+            if not self.shapes or not self.shapes.polys:
+                messagebox.showwarning(APP_NAME, "Open a DXF file first.")
+                return
+            selected = [idx for idx, var in sorted(self.letter_check_vars.items()) if var.get()]
+            if not selected:
+                messagebox.showwarning(APP_NAME, "Please select at least one letter to nest.")
+                return
+            try:
+                sw = float(self.nest_w_var.get())
+                sh = float(self.nest_h_var.get())
+                margin = float(self.nest_margin_var.get())
+                gap = float(self.nest_gap_var.get())
+            except ValueError:
+                messagebox.showerror(APP_NAME, "Enter valid numbers for sheet width, height, margin, and gap.")
+                return
+            unit = self.nest_unit_var.get()
+            allow_rot = bool(self.nest_rot_var.get())
+
+            self.nest_result = nest_selected_letters(
+                self.shapes.polys, selected, sw, sh, unit, margin, gap, allow_rotate=allow_rot
+            )
+            for line in self.nest_result.log:
+                self.log(line)
+            self.fit_nest_view(redraw=True)
+
+        def export_laser_nesting(self):
+            if not self.nest_result or not self.nest_result.sheets:
+                self.run_laser_nesting()
+            if not self.nest_result or not self.nest_result.sheets:
+                return
+            p = self.collect_params() or Params()
+            stem = (Path(self.src_path).stem if self.src_path else "letters") + "_LASER_NEST"
+            out = filedialog.asksaveasfilename(
+                title="Export Laser Nesting DXF",
+                defaultextension=".dxf",
+                initialfile=stem + ".dxf",
+                filetypes=[("DXF drawing", "*.dxf")],
+            )
+            if not out:
+                return
+            try:
+                gap_mm = float(self.nest_gap_var.get())
+            except ValueError:
+                gap_mm = 10.0
+            written = export_laser_nest_dxf(
+                out, self.nest_result, export_unit=p.export_unit,
+                dxf_version=p.dxf_version, gap_mm=gap_mm
+            )
+            self.log(f"Exported Laser Nesting DXF ({p.export_unit}): {written}")
+            messagebox.showinfo(APP_NAME, f"Laser nesting DXF saved to:\n{written}")
+
+        def _add_field(self, parent, row, f):
+            if f.kind == "bool":
+                var = tk.BooleanVar()
+                w = ttk.Checkbutton(parent, text=f.label, variable=var)
+                w.grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            else:
+                var = tk.StringVar()
+                ttk.Label(parent, text=f.label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 6))
+                if f.kind == "choice":
+                    labels = [c[1] for c in f.choices]
+                    self.choice_to_value[f.name] = {c[1]: c[0] for c in f.choices}
+                    self.value_to_choice[f.name] = {c[0]: c[1] for c in f.choices}
+                    w = ttk.Combobox(parent, textvariable=var, values=labels, state="readonly", width=22)
+                elif f.choices:
+                    w = ttk.Combobox(parent, textvariable=var, values=[str(c) for c in f.choices], width=10)
+                else:
+                    hi = f.hi if f.hi is not None else 1e6
+                    step = 0.01 if hi <= 2 else (0.5 if hi <= 60 else 1)
+                    if f.kind == "int":
+                        step = 1
+                    w = ttk.Spinbox(parent, textvariable=var, from_=f.lo if f.lo is not None else -1e6,
+                                    to=hi, increment=step, width=10)
+                w.grid(row=row, column=1, sticky="ew", pady=2)
+            if f.tip:
+                Tip(w, f.tip)
+            self.vars[f.name] = var
+            var.trace_add("write", self._on_change)
+
+        def set_params(self, p: Params):
+            self._loading = True
+            for f in FIELDS:
+                v = getattr(p, f.name)
+                if f.kind == "bool":
+                    self.vars[f.name].set(bool(v))
+                elif f.kind == "choice":
+                    self.vars[f.name].set(self.value_to_choice[f.name].get(v, next(iter(self.value_to_choice[f.name].values()))))
+                else:
+                    self.vars[f.name].set(f"{v:g}" if isinstance(v, float) else str(v))
+            self._count_delta = int(p.count_delta)
+            self.delta_lbl.config(text=f"{self._count_delta:+d}" if self._count_delta else "0")
+            self._loading = False
+            self._update_hint()
+
+        def collect_params(self) -> Optional[Params]:
+            d = {}
+            try:
+                for f in FIELDS:
+                    v = self.vars[f.name].get()
+                    if f.kind == "bool":
+                        d[f.name] = bool(v)
+                    elif f.kind == "choice":
+                        d[f.name] = self.choice_to_value[f.name][v]
+                    elif f.kind == "int":
+                        d[f.name] = int(float(v))
+                    else:
+                        d[f.name] = float(v)
+            except (ValueError, KeyError, tk.TclError):
+                return None
+            p = Params.from_dict(d)
+            p.count_delta = int(self._count_delta)
+            return p if p.module_dia > 0 else None
+
+        def _adjust_count(self, step: int):
+            self._push_undo()
+            self._count_delta += step
+            self.delta_lbl.config(text=f"{self._count_delta:+d}" if self._count_delta else "0")
+            self._update_hint()
+            if self.shapes:
+                self.regenerate()
+
+        def reset_manual(self):
+            if not (self.manual_added or self.manual_deleted or self.manual_moved or self._count_delta):
+                return
+            self._push_undo()
+            self.manual_added.clear()
+            self.manual_deleted.clear()
+            self.manual_moved.clear()
+            self._count_delta = 0
+            self.delta_lbl.config(text="0")
+            self._update_hint()
+            if self.shapes:
+                self.regenerate()
+
+        def _update_hint(self):
+            mode = self.mode_var.get()
+            mode_txt = {
+                "auto": "Drag=Pan, Right-click=Delete LED, Ctrl+Z=Undo",
+                "add": "Left-click=Add LED, Right-click=Delete, Ctrl+Z=Undo",
+                "move": "Left-drag=Move LED, Right-click=Delete, Ctrl+Z=Undo",
+                "delete": "Left-click or Right-click=Delete LED, Ctrl+Z=Undo",
+            }.get(mode, "")
+            self.hint_var.set(mode_txt)
+
+        def _on_change(self, *_):
+            if self._loading:
+                return
+            self._update_hint()
+            if self.auto_var.get() and self.shapes:
+                if self._after:
+                    self.after_cancel(self._after)
+                self._after = self.after(300, self.regenerate)
+
+        def log(self, msg: str, clear=False):
+            self.logbox.configure(state="normal")
+            if clear:
+                self.logbox.delete("1.0", "end")
+            self.logbox.insert("end", msg + "\n")
+            self.logbox.see("end")
+            self.logbox.configure(state="disabled")
+
+        def _update_letter_counts(self, lay):
+            self.letter_box.configure(state="normal")
+            self.letter_box.delete("1.0", "end")
+            if not lay or not lay.per_letter:
+                self.letter_box.configure(state="disabled")
+                return
+            lines = []
+            for si in sorted(lay.per_letter.keys()):
+                d = lay.per_letter[si]
+                lines.append(f"Letter {si + 1}: {d['total']} LEDs  [Border:{d['outer']}  Fill:{d['inner']}  Manual:{d['manual']}]")
+            self.letter_box.insert("end", "\n".join(lines))
+            self.letter_box.configure(state="disabled")
+
+        def open_file(self, path=None):
+            path = path or filedialog.askopenfilename(
+                title="Open DXF", filetypes=[("DXF drawing", "*.dxf"), ("All files", "*.*")])
+            if not path:
+                return
+            self.src_path = path
+            self.manual_added.clear()
+            self.manual_deleted.clear()
+            self.manual_moved.clear()
+            self._undo_stack.clear()
+            self.mod_result = None
+            self.nest_result = None
+            self.reload()
+
+        def reload(self):
+            if not self.src_path:
+                return self.open_file()
+            p = self.collect_params() or Params()
+            self.config(cursor="watch")
+            self.update_idletasks()
+            try:
+                self.shapes = load_shapes(self.src_path, p.input_units, p.flatten_tol, p.join_tol)
+            except Exception:
+                self.log("ERROR reading DXF:\n" + traceback.format_exc(), clear=True)
+                self.config(cursor="")
+                return
+            self.config(cursor="")
+            self.title(f"{APP_NAME} - {Path(self.src_path).name}")
+            self.log("\n".join(self.shapes.log), clear=True)
+            self._refresh_letter_selector()
+            self.fit_view()
+            self.regenerate()
+            if self.shapes and self.shapes.polys:
+                self.run_module_estimator()
+
+        def regenerate(self):
+            if self._after:
+                self.after_cancel(self._after)
+                self._after = None
+            p = self.collect_params()
+            if p is None or not self.shapes or not self.shapes.polys:
+                return
+            self.config(cursor="watch")
+            self.update_idletasks()
+            try:
+                self.layout = generate(
+                    self.shapes.polys, p,
+                    manual_added=self.manual_added,
+                    manual_deleted=self.manual_deleted,
+                    manual_moved=self.manual_moved,
+                )
+            except Exception as e:
+                self.layout = None
+                self.config(cursor="")
+                self.log(f"ERROR: {e}" if isinstance(e, ValueError) else traceback.format_exc())
+                self.redraw()
+                return
+            self.config(cursor="")
+            self.cur_params = p
+            st = self.layout.stats
+            ports = "  ".join(f"{p.port_prefix}{pn}:{n}" for pn, n, _z in st["ports"][:12])
+            if len(st["ports"]) > 12:
+                ports += " ..."
+            self.stats_var.set(
+                f"Pixel LEDs: Border {st['outer']} | Fill {st['inner']} | Manual {st.get('manual', 0)} | Total {st['total']} | {ports}"
+            )
+            self._update_letter_counts(self.layout)
+            if self.layout.log:
+                self.log("\n".join(self.layout.log))
+            self.redraw()
+
+        def do_export(self):
+            self.regenerate()
+            if not self.layout or not self.layout.chains:
+                messagebox.showwarning(APP_NAME, "Nothing to export yet - open a DXF and generate first.")
+                return
+            p = self.cur_params
+            stem = (Path(self.src_path).stem if self.src_path else "letters") + "_LED"
+            init_dir = str(Path(self.src_path).parent) if self.src_path else None
+            out = filedialog.asksaveasfilename(
+                title="Export LedEdit DXF", defaultextension=".dxf", initialfile=stem + ".dxf",
+                initialdir=init_dir, filetypes=[("DXF drawing", "*.dxf")])
+            if not out:
+                return
+            try:
+                files = export_all(out, self.layout, p)
+            except Exception:
+                self.log("EXPORT ERROR:\n" + traceback.format_exc())
+                messagebox.showerror(APP_NAME, "Export failed - see the log.")
+                return
+            self.log("Exported:\n  " + "\n  ".join(str(f) for f in files))
+            save_last_params(p)
+            if messagebox.askyesno(APP_NAME, f"{len(files)} file(s) written to\n{Path(out).parent}\n\nOpen folder?"):
+                try:
+                    os.startfile(str(Path(out).parent))
+                except Exception:
+                    pass
+
+        def save_preset(self):
+            p = self.collect_params()
+            if not p:
+                return
+            f = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Preset", "*.json")])
+            if f:
+                p.save(f)
+
+        def load_preset(self):
+            f = filedialog.askopenfilename(filetypes=[("Preset", "*.json")])
+            if f:
+                loaded = Params.load(f)
+                self._count_delta = loaded.count_delta
+                self.set_params(loaded)
+                self.regenerate()
+
+        def on_close(self):
+            p = self.collect_params()
+            if p:
+                save_last_params(p)
+            self.destroy()
+
+        def _fit_active_view(self, redraw=False):
+            idx = self.page_nb.index(self.page_nb.select())
+            if idx == 1:
+                self.fit_mod_view(redraw=redraw)
+            elif idx == 2:
+                self.fit_nest_view(redraw=redraw)
+            else:
+                self.fit_view(redraw=redraw)
+
+        def _screen_to_world(self, sx: float, sy: float) -> Tuple[float, float]:
+            return ((sx - self.ox) / self.k, -(sy - self.oy) / self.k)
+
+        def _find_nearest_pixel(self, wx: float, wy: float, max_dist_mm: float = 25.0):
+            if not self.layout:
+                return None
+            best = None
+            best_d2 = max_dist_mm ** 2
+            auto_counter = 0
+            for q in self.layout.pixels:
+                if not q.manual:
+                    d2 = (q.x - wx) ** 2 + (q.y - wy) ** 2
+                    if d2 <= best_d2:
+                        best_d2 = d2
+                        best = ("auto", auto_counter, q)
+                    auto_counter += 1
+            for add_idx, item in enumerate(self.manual_added):
+                d2 = (item["x"] - wx) ** 2 + (item["y"] - wy) ** 2
+                if d2 <= best_d2:
+                    best_d2 = d2
+                    best = ("added", add_idx, item)
+            return best
+
+        def fit_view(self, redraw=False):
+            self.update_idletasks()
+            W, H = max(self.canvas.winfo_width(), 50), max(self.canvas.winfo_height(), 50)
+            if not self.shapes or not self.shapes.polys:
+                return
+            x0, y0, x1, y1 = self.shapes.bounds
+            if self.layout:
+                for q in self.layout.pixels:
+                    x0, y0, x1, y1 = min(x0, q.x), min(y0, q.y), max(x1, q.x), max(y1, q.y)
+            bw, bh = max(x1 - x0, 1e-6), max(y1 - y0, 1e-6)
+            self.k = 0.92 * min(W / bw, H / bh)
+            self.ox = W / 2 - (x0 + x1) / 2 * self.k
+            self.oy = H / 2 + (y0 + y1) / 2 * self.k
+            if redraw:
+                self.redraw()
+
+        def fit_mod_view(self, redraw=False):
+            self.update_idletasks()
+            W, H = max(self.mod_canvas.winfo_width(), 50), max(self.mod_canvas.winfo_height(), 50)
+            if not self.shapes or not self.shapes.polys:
+                if redraw:
+                    self.redraw_modules()
+                return
+            x0, y0, x1, y1 = self.shapes.bounds
+            bw, bh = max(x1 - x0, 1e-6), max(y1 - y0, 1e-6)
+            self.mk = 0.90 * min(W / bw, H / bh)
+            self.mox = W / 2 - (x0 + x1) / 2 * self.mk
+            self.moy = H / 2 + (y0 + y1) / 2 * self.mk
+            if redraw:
+                self.redraw_modules()
+
+        def fit_nest_view(self, redraw=False):
+            self.update_idletasks()
+            W, H = max(self.nest_canvas.winfo_width(), 50), max(self.nest_canvas.winfo_height(), 50)
+            if not self.nest_result or not self.nest_result.sheets:
+                if redraw:
+                    self.redraw_nest()
+                return
+            try:
+                gap_mm = float(self.nest_gap_var.get())
+            except ValueError:
+                gap_mm = 10.0
+            sh0 = self.nest_result.sheets[0]
+            stride = sh0.width_mm + max(100.0, gap_mm * 4)
+            x0, y0 = 0.0, 0.0
+            x1 = (len(self.nest_result.sheets) - 1) * stride + sh0.width_mm
+            y1 = sh0.height_mm
+            bw, bh = max(x1 - x0, 1e-6), max(y1 - y0, 1e-6)
+            self.nk = 0.90 * min(W / bw, H / bh)
+            self.nox = W / 2 - (x0 + x1) / 2 * self.nk
+            self.noy = H / 2 + (y0 + y1) / 2 * self.nk
+            if redraw:
+                self.redraw_nest()
+
+        def _press(self, e):
+            mode = self.mode_var.get()
+            wx, wy = self._screen_to_world(e.x, e.y)
+            if mode == "add" and self.shapes and self.shapes.polys:
+                self._push_undo()
+                pt = Point(wx, wy)
+                best_si = min(range(len(self.shapes.polys)),
+                              key=lambda si: self.shapes.polys[si].centroid.distance(pt))
+                self.manual_added.append({"x": wx, "y": wy, "shape": best_si})
+                self.regenerate()
+                return
+            if mode == "delete":
+                hit = self._find_nearest_pixel(wx, wy)
+                if hit:
+                    self._push_undo()
+                    kind, idx, _ = hit
+                    if kind == "auto":
+                        self.manual_deleted.add(idx)
+                    else:
+                        self.manual_added.pop(idx)
+                    self.regenerate()
+                return
+            if mode == "move":
+                hit = self._find_nearest_pixel(wx, wy)
+                if hit:
+                    self._push_undo()
+                    kind, idx, _ = hit
+                    if kind == "auto":
+                        self._drag_auto_idx = idx
+                    else:
+                        self._drag_added_idx = idx
+                    return
+            self._pan_start = (e.x, e.y)
+
+        def _drag_move(self, e):
+            wx, wy = self._screen_to_world(e.x, e.y)
+            if self._drag_auto_idx is not None:
+                self.manual_moved[self._drag_auto_idx] = (wx, wy)
+                self.regenerate()
+                return
+            if self._drag_added_idx is not None and 0 <= self._drag_added_idx < len(self.manual_added):
+                self.manual_added[self._drag_added_idx]["x"] = wx
+                self.manual_added[self._drag_added_idx]["y"] = wy
+                self.regenerate()
+                return
+            if self._pan_start:
+                dx, dy = e.x - self._pan_start[0], e.y - self._pan_start[1]
+                self._pan_start = (e.x, e.y)
+                self.ox += dx
+                self.oy += dy
+                self.canvas.move("all", dx, dy)
+
+        def _release_1(self, _e):
+            self._pan_start = None
+            self._drag_auto_idx = None
+            self._drag_added_idx = None
+
+        def _right_click(self, e):
+            wx, wy = self._screen_to_world(e.x, e.y)
+            hit = self._find_nearest_pixel(wx, wy)
+            if hit:
+                self._push_undo()
+                kind, idx, _ = hit
+                if kind == "auto":
+                    self.manual_deleted.add(idx)
+                else:
+                    self.manual_added.pop(idx)
+                self.regenerate()
+
+        def _mod_drag(self, e):
+            if self._mod_pan_start:
+                dx, dy = e.x - self._mod_pan_start[0], e.y - self._mod_pan_start[1]
+                self._mod_pan_start = (e.x, e.y)
+                self.mox += dx
+                self.moy += dy
+                self.mod_canvas.move("all", dx, dy)
+
+        def _nest_drag(self, e):
+            if self._nest_pan_start:
+                dx, dy = e.x - self._nest_pan_start[0], e.y - self._nest_pan_start[1]
+                self._nest_pan_start = (e.x, e.y)
+                self.nox += dx
+                self.noy += dy
+                self.nest_canvas.move("all", dx, dy)
+
+        def _wheel(self, e):
+            self._zoom_canvas("led", e, 1.2 ** (e.delta / 120.0))
+
+        def _zoom_canvas(self, tag: str, e, f: float):
+            if tag == "led":
+                wx, wy = (e.x - self.ox) / self.k, -(e.y - self.oy) / self.k
+                self.k = min(max(self.k * f, 1e-4), 1e3)
+                self.ox = e.x - wx * self.k
+                self.oy = e.y + wy * self.k
+                self.redraw()
+            elif tag == "mod":
+                wx, wy = (e.x - self.mox) / self.mk, -(e.y - self.moy) / self.mk
+                self.mk = min(max(self.mk * f, 1e-4), 1e3)
+                self.mox = e.x - wx * self.mk
+                self.moy = e.y + wy * self.mk
+                self.redraw_modules()
+            else:
+                wx, wy = (e.x - self.nox) / self.nk, -(e.y - self.noy) / self.nk
+                self.nk = min(max(self.nk * f, 1e-4), 1e3)
+                self.nox = e.x - wx * self.nk
+                self.noy = e.y + wy * self.nk
+                self.redraw_nest()
+
+        def _motion(self, e):
+            if self.shapes:
+                wx, wy = self._screen_to_world(e.x, e.y)
+                self.coord_var.set(f"x {wx:,.1f} mm   y {wy:,.1f} mm")
+
+        def redraw(self):
+            c = self.canvas
+            c.delete("all")
+            if not self.shapes or not self.shapes.polys:
+                return
+            k, ox, oy = self.k, self.ox, self.oy
+
+            def flat(coords):
+                out = []
+                for x, y in coords:
+                    out.append(x * k + ox)
+                    out.append(oy - y * k)
+                return out
+
+            if self.outline_var.get():
+                for g in sorted(self.shapes.polys, key=lambda g: -g.area):
+                    c.create_polygon(flat(g.exterior.coords), fill=SHAPE_FILL, outline=SHAPE_EDGE, width=1)
+                    for h in g.interiors:
+                        c.create_polygon(flat(h.coords), fill=CANVAS_BG, outline=SHAPE_EDGE, width=1)
+
+            lay = self.layout
+            if not lay:
+                return
+            p = getattr(self, "cur_params", Params())
+            r = max(2.0, (p.module_dia / 2.0) * k)
+
+            if self.wire_var.get():
+                for ch in lay.chains:
+                    if not ch.pixels:
                         continue
-                    # Walk segment by segment so each module aligns cleanly with the stroke segment
-                    for a, b in zip(coords[:-1], coords[1:]):
-                        dx, dy = b[0] - a[0], b[1] - a[1]
-                        seg_len = math.hypot(dx, dy)
-                        if seg_len < 1e-3:
-                            continue
-                        seg_ang = math.degrees(math.atan2(dy, dx))
-                        if orientation == "horizontal":
-                            mod_ang = 0.0
-                        elif orientation == "vertical":
-                            mod_ang = 90.0
-                        else:
-                            # Align long axis (h_mm) along segment direction
-                            mod_ang = seg_ang - 90.0
+                    col = OUTER_WIRE if ch.pixels[0].zone == "outer" else INNER_WIRE
+                    if len(ch.pixels) > 1:
+                        c.create_line(*flat([(q.x, q.y) for q in ch.pixels]), fill=col, width=1)
+                    if ch.label_xy:
+                        c.create_line(*flat([ch.label_xy, (ch.pixels[0].x, ch.pixels[0].y)]), fill="#333", dash=(2, 2))
 
-                        n_steps = max(1, int(seg_len // step_along) + 1)
-                        for s_i in range(n_steps):
-                            t = (s_i + 0.5) / n_steps if seg_len >= step_along else 0.5
-                            px = a[0] + dx * t
-                            py = a[1] + dy * t
-                            if not try_place(px, py, mod_ang):
-                                # Try perpendicular fallback (0 / 90) if diagonal clips corner
-                                if orientation == "auto":
-                                    try_place(px, py, 0.0) or try_place(px, py, 90.0)
-
-        # Pass 2: Structured grid fill in any remaining wide pockets (e.g. thick serifs / intersections)
-        minx, miny, maxx, maxy = safe_area.bounds
-        cand_angles = [0.0, 90.0] if orientation == "auto" else ([0.0] if orientation == "horizontal" else [90.0])
-        for ang in cand_angles:
-            th = math.radians(ang)
-            eff_w = abs(w_mm * math.cos(th)) + abs(h_mm * math.sin(th))
-            eff_h = abs(w_mm * math.sin(th)) + abs(h_mm * math.cos(th))
-            sx = eff_w + max(1.0, module_gap_mm)
-            sy = eff_h + max(1.0, row_gap_mm)
-            y = miny + eff_h * 0.5
-            while y <= maxy - eff_h * 0.5 + 1e-6:
-                x = minx + eff_w * 0.5
-                while x <= maxx - eff_w * 0.5 + 1e-6:
-                    try_place(x, y, ang)
-                    x += sx * 0.5
-                y += sy * 0.5
-
-        placed_all.extend(letter_modules)
-        per_letter[si] = {
-            "modules": len(letter_modules),
-            "lenses": len(letter_modules) * lenses,
-        }
-
-    log.append(
-        f"Sign Module Estimator ({label}): {len(placed_all)} modules "
-        f"({sum(m.lenses for m in placed_all)} lenses) placed cleanly inside {len(shapes)} letter(s)."
-    )
-    return ModuleEstimateResult(
-        preset_key=preset_key,
-        preset_label=label,
-        w_mm=w_mm,
-        h_mm=h_mm,
-        lenses_per_module=lenses,
-        modules=placed_all,
-        per_letter=per_letter,
-        log=log,
-    )
-
-
-# ----------------------------------------------------------------------------- Pixel LED Zones
-def outer_rings_for_shape(poly: Polygon, c_o: float, pitch: float, min_c2c: float,
-                          corner_angle: float) -> List[List[XY]]:
-    region = poly.buffer(-c_o, quad_segs=QUAD, join_style="round")
-    rings: List[List[XY]] = []
-    for part in iter_polygons(region):
-        part = orient(part, 1.0)
-        for ring in [part.exterior, *part.interiors]:
-            pts = sample_ring(list(ring.coords), pitch, min_c2c, corner_angle)
-            if pts:
-                rings.append(pts)
-    return rings
-
-
-def lattice_units(region, pitch: float, pattern: str, angle_deg: float, anchor: XY) -> List[Unit]:
-    if region.is_empty:
-        return []
-    minx, miny, maxx, maxy = region.bounds
-    th = math.radians(angle_deg)
-    c, s = math.cos(th), math.sin(th)
-    ax, ay = anchor
-    cx = np.array([minx, maxx, maxx, minx], float) - ax
-    cy = np.array([miny, miny, maxy, maxy], float) - ay
-    u = cx * c + cy * s
-    v = -cx * s + cy * c
-    hexp = pattern == "hex"
-    dx = pitch
-    dy = pitch * math.sqrt(3) / 2 if hexp else pitch
-    i0, i1 = int(math.floor(u.min() / dx)) - 1, int(math.ceil(u.max() / dx)) + 1
-    j0, j1 = int(math.floor(v.min() / dy)) - 1, int(math.ceil(v.max() / dy)) + 1
-    jj, ii = np.meshgrid(np.arange(j0, j1 + 1), np.arange(i0, i1 + 1), indexing="ij")
-    uu = ii * dx + ((jj % 2) * dx / 2 if hexp else 0.0)
-    vv = jj * dy
-    X = ax + uu * c - vv * s
-    Y = ay + uu * s + vv * c
-    inside = shapely.contains_xy(region, X.ravel(), Y.ravel()).reshape(X.shape)
-
-    units: List[Unit] = []
-    for r in range(inside.shape[0]):
-        m = np.where(inside[r])[0]
-        if len(m):
-            units.append(Unit(list(zip(X[r][m].tolist(), Y[r][m].tolist())), "row", float(jj[r, 0])))
-
-    if units:
-        selx = np.array([p[0] for u_ in units for p in u_.pts])
-        sely = np.array([p[1] for u_ in units for p in u_.pts])
-    else:
-        selx = sely = np.array([])
-    for part in iter_polygons(region):
-        if len(selx) and shapely.contains_xy(part, selx, sely).any():
-            continue
-        cxp, cyp = _center_point(part)
-        vrow = (-(cxp - ax) * s + (cyp - ay) * c) / dy
-        units.append(Unit([(cxp, cyp)], "row", float(vrow)))
-    return units
-
-
-def ring_units(poly: Polygon, c_i: float, pitch: float, min_c2c: float,
-               max_levels: int = 200) -> List[Unit]:
-    units: List[Unit] = []
-    for k in range(max_levels):
-        region = poly.buffer(-(c_i + k * pitch), quad_segs=QUAD, join_style="round")
-        if region.is_empty:
-            break
-        for part in iter_polygons(region):
-            part = orient(part, 1.0)
-            if part.exterior.length < pitch:
-                units.append(Unit([_center_point(part)], "ring", float(k)))
-                continue
-            for ring in [part.exterior, *part.interiors]:
-                pts = sample_ring(list(ring.coords), pitch, min_c2c, 0.0)
-                if pts:
-                    units.append(Unit(pts, "ring", float(k)))
-    return units
-
-
-def order_nearest(points: List[XY], cur: XY) -> List[XY]:
-    if not points:
-        return []
-    pts = np.asarray(points, float)
-    used = np.zeros(len(pts), bool)
-    c = np.asarray(cur, float)
-    out = []
-    for _ in range(len(pts)):
-        d = ((pts - c) ** 2).sum(1)
-        d[used] = np.inf
-        i = int(d.argmin())
-        used[i] = True
-        out.append(i)
-        c = pts[i]
-    return [(float(pts[i, 0]), float(pts[i, 1])) for i in out]
-
-
-def chain_rings(rings: List[List[XY]], cur: XY) -> List[XY]:
-    rings = [list(r) for r in rings if r]
-    out: List[XY] = []
-    while rings:
-        best = None
-        for ri, r in enumerate(rings):
-            d = ((np.asarray(r, float) - np.asarray(cur, float)) ** 2).sum(1)
-            k = int(d.argmin())
-            if best is None or d[k] < best[0]:
-                best = (d[k], ri, k)
-        _, ri, k = best
-        r = rings.pop(ri)
-        r = r[k:] + r[:k]
-        out.extend(r)
-        cur = r[-1]
-    return out
-
-
-def order_inner(units: List[Unit], pattern: str, mode: str, cur: XY) -> List[XY]:
-    units = [u for u in units if u.pts]
-    if not units:
-        return []
-    if mode == "nearest":
-        return order_nearest([p for u in units for p in u.pts], cur)
-    if pattern == "rings":
-        out: List[XY] = []
-        for lvl in sorted({u.order for u in units}):
-            ring_pts = [u.pts for u in units if u.order == lvl]
-            seg = chain_rings(ring_pts, cur)
-            out.extend(seg)
-            if seg:
-                cur = seg[-1]
-        return out
-    rows = sorted(units, key=lambda u: u.order)
-    cx, cy = cur
-    cands = [
-        (rows[0].pts[0], False, False), (rows[0].pts[-1], False, True),
-        (rows[-1].pts[0], True, False), (rows[-1].pts[-1], True, True),
-    ]
-    _, reverse_rows, first_reversed = min(
-        cands, key=lambda t: (t[0][0] - cx) ** 2 + (t[0][1] - cy) ** 2)
-    if reverse_rows:
-        rows = rows[::-1]
-    out = []
-    for i, u in enumerate(rows):
-        pts = list(u.pts)
-        if (i % 2 == 1) != first_reversed:
-            pts.reverse()
-        out.extend(pts)
-    return out
-
-
-def _split(seq: list, max_n: int) -> List[list]:
-    if max_n and max_n > 0 and len(seq) > max_n:
-        return [seq[i:i + max_n] for i in range(0, len(seq), max_n)]
-    return [seq] if seq else []
-
-
-def nest_selected_letters(
-    all_shapes: List[Polygon],
-    selected_indices: Sequence[int],
-    sheet_w_val: float,
-    sheet_h_val: float,
-    sheet_unit: str,
-    margin_mm: float,
-    gap_mm: float,
-    allow_rotate: bool = True,
-) -> LaserNestResult:
-    """Pack ONLY user-selected letter polygons onto custom-sized laser sheets."""
-    log: List[str] = []
-    scale = unit_to_mm(sheet_unit)
-    sw = max(10.0, float(sheet_w_val) * scale)
-    sh = max(10.0, float(sheet_h_val) * scale)
-    margin = max(0.0, float(margin_mm))
-    gap = max(0.0, float(gap_mm))
-
-    usable_w = max(1.0, sw - 2 * margin)
-    usable_h = max(1.0, sh - 2 * margin)
-
-    sel_set = set(selected_indices)
-    skipped = [i for i in range(len(all_shapes)) if i not in sel_set]
-    selected_items = [(i, all_shapes[i]) for i in sorted(sel_set) if 0 <= i < len(all_shapes)]
-    if not selected_items:
-        return LaserNestResult([], skipped, ["No letters selected for laser nesting."])
-
-    selected_items.sort(key=lambda item: -(item[1].bounds[3] - item[1].bounds[1]))
-
-    sheets_data = []
-    for src_idx, poly in selected_items:
-        minx, miny, maxx, maxy = poly.bounds
-        w, h = max(1e-3, maxx - minx), max(1e-3, maxy - miny)
-        placed = False
-
-        for sh_info in sheets_data:
-            for row in sh_info["rows"]:
-                if row["cur_x"] + w <= usable_w + 1e-6 and h <= row["h"] + 1e-6:
-                    nx = margin + row["cur_x"] - minx
-                    ny = margin + row["y0"] - miny
-                    row["cur_x"] += w + gap
-                    sh_info["parts"].append((src_idx, affinity.translate(poly, nx, ny), 0.0))
-                    placed = True
-                    break
-                if allow_rotate and row["cur_x"] + h <= usable_w + 1e-6 and w <= row["h"] + 1e-6:
-                    rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
-                    rminx, rminy, _, _ = rot_p.bounds
-                    nx = margin + row["cur_x"] - rminx
-                    ny = margin + row["y0"] - rminy
-                    row["cur_x"] += h + gap
-                    sh_info["parts"].append((src_idx, affinity.translate(rot_p, nx, ny), 90.0))
-                    placed = True
-                    break
-            if placed:
-                break
-
-            next_y = sh_info["used_h"]
-            if w <= usable_w + 1e-6 and next_y + h <= usable_h + 1e-6:
-                nx = margin - minx
-                ny = margin + next_y - miny
-                sh_info["rows"].append({"y0": next_y, "h": h, "cur_x": w + gap})
-                sh_info["used_h"] = next_y + h + gap
-                sh_info["parts"].append((src_idx, affinity.translate(poly, nx, ny), 0.0))
-                placed = True
-                break
-            if allow_rotate and h <= usable_w + 1e-6 and next_y + w <= usable_h + 1e-6:
-                rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
-                rminx, rminy, _, _ = rot_p.bounds
-                nx = margin - rminx
-                ny = margin + next_y - rminy
-                sh_info["rows"].append({"y0": next_y, "h": w, "cur_x": h + gap})
-                sh_info["used_h"] = next_y + w + gap
-                sh_info["parts"].append((src_idx, affinity.translate(rot_p, nx, ny), 90.0))
-                placed = True
-                break
-
-        if not placed:
-            sh_info = {"rows": [], "used_h": 0.0, "parts": []}
-            if w <= usable_w + 1e-6 and h <= usable_h + 1e-6:
-                nx = margin - minx
-                ny = margin - miny
-                sh_info["rows"].append({"y0": 0.0, "h": h, "cur_x": w + gap})
-                sh_info["used_h"] = h + gap
-                sh_info["parts"].append((src_idx, affinity.translate(poly, nx, ny), 0.0))
-            elif allow_rotate and h <= usable_w + 1e-6 and w <= usable_h + 1e-6:
-                rot_p = affinity.rotate(poly, 90.0, origin=(minx, miny))
-                rminx, rminy, _, _ = rot_p.bounds
-                nx = margin - rminx
-                ny = margin - rminy
-                sh_info["rows"].append({"y0": 0.0, "h": w, "cur_x": h + gap})
-                sh_info["used_h"] = w + gap
-                sh_info["parts"].append((src_idx, affinity.translate(rot_p, nx, ny), 90.0))
-            else:
-                log.append(f"Warning: Letter {src_idx + 1} exceeds sheet {sheet_w_val:g}x{sheet_h_val:g} {sheet_unit}; placed on its own sheet.")
-                nx = margin - minx
-                ny = margin - miny
-                sh_info["rows"].append({"y0": 0.0, "h": h, "cur_x": w + gap})
-                sh_info["used_h"] = h + gap
-                sh_info["parts"].append((src_idx, affinity.translate(poly, nx, ny), 0.0))
-            sheets_data.append(sh_info)
-
-    result_sheets: List[LaserSheet] = []
-    for idx, sh_info in enumerate(sheets_data, 1):
-        parts = [
-            NestedPart(source_index=src_idx, sheet=idx, poly=poly, rot_deg=rot)
-            for src_idx, poly, rot in sh_info["parts"]
-        ]
-        result_sheets.append(LaserSheet(index=idx, width_mm=sw, height_mm=sh, parts=parts))
-
-    log.append(
-        f"Laser Nesting: {len(selected_items)} selected letter(s) packed across {len(result_sheets)} sheet(s) "
-        f"[{sheet_w_val:g}x{sheet_h_val:g} {sheet_unit}]."
-    )
-    return LaserNestResult(sheets=result_sheets, skipped_indices=skipped, log=log)
-
-
-def generate(
-    shapes: List[Polygon],
-    p: Params,
-    manual_added: Optional[List[Dict]] = None,
-    manual_deleted: Optional[set] = None,
-    manual_moved: Optional[Dict[int, XY]] = None,
-) -> Layout:
-    """Generate clean round Pixel LED layout (Workspace 1)."""
-    log: List[str] = []
-    shapes = sorted(shapes, key=lambda g: (g.centroid.x, g.centroid.y))
-    if not shapes:
-        return Layout([], ["No shapes loaded."], {}, [], {})
-
-    manual_deleted = manual_deleted or set()
-    manual_moved = manual_moved or {}
-    manual_added = manual_added or []
-
-    d = float(p.module_dia)
-    min_c2c = d + max(0.0, p.min_gap)
-    pitch_factor = max(0.45, 1.0 - float(p.count_delta) * 0.05)
-    o_pitch = max(min_c2c, float(p.outer_pitch) * pitch_factor)
-    i_pitch = max(min_c2c, float(p.inner_pitch) * pitch_factor)
-
-    c_o = p.wall_margin + d / 2.0
-    c_i = c_o + d + max(0.0, p.zone_gap)
-
-    est = sum(g.length for g in shapes) / o_pitch + sum(g.area for g in shapes) / (0.8 * i_pitch ** 2)
-    if est > MAX_PIXELS:
-        raise ValueError(f"About {est:,.0f} pixels would be generated (limit {MAX_PIXELS:,}).")
-
-    allb = np.array([s.bounds for s in shapes])
-    anchor = (float(allb[:, 0].min()), float(allb[:, 1].min()))
-
-    index = PointIndex(min_c2c)
-    removed = {"outer": 0, "inner": 0}
-
-    outer_rings: List[List[List[XY]]] = []
-    for g in shapes:
-        kept_rings: List[List[XY]] = []
-        if p.outer_enabled:
-            raw = outer_rings_for_shape(g, c_o, o_pitch, min_c2c,
-                                        p.corner_angle if p.outer_corners else 0.0)
-            for ring in raw:
-                kept = []
-                for pt in ring:
-                    if index.try_add(*pt):
-                        kept.append(pt)
-                    else:
-                        removed["outer"] += 1
-                if kept:
-                    kept_rings.append(kept)
-        outer_rings.append(kept_rings)
-
-    inner_units: List[List[Unit]] = []
-    for g in shapes:
-        units: List[Unit] = []
-        if p.inner_enabled:
-            if p.inner_pattern == "rings":
-                units = ring_units(g, c_i, i_pitch, min_c2c)
-            else:
-                region = g.buffer(-c_i, quad_segs=QUAD, join_style="round")
-                units = lattice_units(region, i_pitch, p.inner_pattern, p.inner_angle, anchor)
-            for u in units:
-                kept = []
-                for pt in u.pts:
-                    if index.try_add(*pt):
-                        kept.append(pt)
-                    else:
-                        removed["inner"] += 1
-                u.pts = kept
-            units = [u for u in units if u.pts]
-        inner_units.append(units)
-
-    cur_o = cur_i = (anchor[0], anchor[1])
-    outer_pts: List[List[XY]] = []
-    inner_pts: List[List[XY]] = []
-    for si in range(len(shapes)):
-        seq = chain_rings(outer_rings[si], cur_o)
-        if seq:
-            cur_o = seq[-1]
-        outer_pts.append(seq)
-        seq = order_inner(inner_units[si], p.inner_pattern, p.inner_order, cur_i)
-        if seq:
-            cur_i = seq[-1]
-        inner_pts.append(seq)
-
-    auto_pixels: List[Pixel] = []
-    for zone, src in (("outer", outer_pts), ("inner", inner_pts)):
-        for si in range(len(shapes)):
-            for x, y in src[si]:
-                auto_pixels.append(Pixel(x=x, y=y, zone=zone, shape=si, manual=False))
-
-    filtered_auto: List[Pixel] = []
-    for auto_idx, q in enumerate(auto_pixels):
-        if auto_idx in manual_deleted:
-            continue
-        if auto_idx in manual_moved:
-            nx, ny = manual_moved[auto_idx]
-            q.x, q.y = float(nx), float(ny)
-            q.manual = True
-        filtered_auto.append(q)
-
-    for item in manual_added:
-        mx, my = float(item["x"]), float(item["y"])
-        si = max(0, min(len(shapes) - 1, int(item.get("shape", 0))))
-        filtered_auto.append(Pixel(x=mx, y=my, zone="manual", shape=si, manual=True))
-
-    by_zone_shape: Dict[Tuple[str, int], List[Pixel]] = {}
-    for q in filtered_auto:
-        by_zone_shape.setdefault((q.zone, q.shape), []).append(q)
-
-    letter_scope = p.chain_scope == "letter"
-    specs: List[List[Pixel]] = []
-    spec_zone: List[str] = []
-    zones_present = ["outer", "inner", "manual"]
-
-    if p.wiring == "linked":
-        first, second = ("outer", "inner") if p.linked_order == "outer_first" else ("inner", "outer")
-        order_zones = [first, second, "manual"]
-        if letter_scope:
-            for si in range(len(shapes)):
-                s = [q for zn in order_zones for q in by_zone_shape.get((zn, si), [])]
-                if s:
-                    specs.append(s)
-                    spec_zone.append("linked")
-        else:
-            s = [q for zn in order_zones for si in range(len(shapes)) for q in by_zone_shape.get((zn, si), [])]
-            if s:
-                specs.append(s)
-                spec_zone.append("linked")
-    else:
-        for zn in zones_present:
-            if letter_scope:
-                for si in range(len(shapes)):
-                    s = by_zone_shape.get((zn, si), [])
-                    if s:
-                        specs.append(s)
-                        spec_zone.append(zn)
-            else:
-                s = [q for si in range(len(shapes)) for q in by_zone_shape.get((zn, si), [])]
-                if s:
-                    specs.append(s)
-                    spec_zone.append(zn)
-
-    chains: List[PortChain] = []
-    next_port = max(1, int(p.outer_first_port))
-    inner_started = False
-    for spec, zn in zip(specs, spec_zone):
-        if zn == "inner" and not inner_started:
-            inner_started = True
-            if p.inner_first_port and p.inner_first_port > 0:
-                next_port = int(p.inner_first_port)
-        for part in _split(spec, int(p.max_per_port)):
-            chains.append(PortChain(next_port, part))
-            next_port += 1
-
-    cents = [_center_point(g) for g in shapes]
-    g_i = 0
-    placed: List[XY] = []
-    for ch in chains:
-        if not ch.pixels:
-            continue
-        f = ch.pixels[0]
-        vx, vy = f.x - cents[f.shape][0], f.y - cents[f.shape][1]
-        n = math.hypot(vx, vy)
-        vx, vy = (vx / n, vy / n) if n > 1e-9 else (-1.0, 0.0)
-        lx, ly = f.x + vx * p.label_offset, f.y + vy * p.label_offset
-        for _ in range(12):
-            if all(math.hypot(lx - ax, ly - ay) >= 3 * p.label_height for ax, ay in placed):
-                break
-            lx, ly = lx + vx * 2 * p.label_height, ly + vy * 2 * p.label_height
-        placed.append((lx, ly))
-        ch.label_xy = (lx, ly)
-        for k, q in enumerate(ch.pixels, 1):
-            g_i += 1
-            q.port, q.idx, q.gidx = ch.port, k, g_i
-
-    if p.outer_map_dx or p.outer_map_dy:
-        for ch in chains:
-            if ch.pixels and ch.pixels[0].zone == "outer" and ch.label_xy:
-                lx, ly = ch.label_xy
-                ch.label_xy = (lx + p.outer_map_dx, ly + p.outer_map_dy)
-            for q in ch.pixels:
+            for q in lay.pixels:
+                cx, cy = q.x * k + ox, oy - q.y * k
                 if q.zone == "outer":
-                    q.x += p.outer_map_dx
-                    q.y += p.outer_map_dy
+                    fill, edge = OUTER_FILL, OUTER_EDGE
+                elif q.zone == "manual":
+                    fill, edge = MANUAL_FILL, MANUAL_EDGE
+                else:
+                    fill, edge = INNER_FILL, INNER_EDGE
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=fill, outline=edge)
 
-    all_px = [q for c in chains for q in c.pixels]
-    per_letter: Dict[int, Dict[str, int]] = {}
-    for si in range(len(shapes)):
-        s_px = [q for q in all_px if q.shape == si]
-        per_letter[si] = {
-            "outer": sum(1 for q in s_px if q.zone == "outer"),
-            "inner": sum(1 for q in s_px if q.zone == "inner"),
-            "manual": sum(1 for q in s_px if q.zone == "manual"),
-            "total": len(s_px),
-        }
+            if self.num_var.get() and r >= 6 and lay.stats["total"] < 4000:
+                fs = max(6, int(r * 0.8))
+                for q in lay.pixels:
+                    c.create_text(q.x * k + ox, oy - q.y * k, text=str(q.idx), font=("TkDefaultFont", fs))
 
-    stats = {
-        "outer": sum(1 for q in all_px if q.zone == "outer"),
-        "inner": sum(1 for q in all_px if q.zone == "inner"),
-        "manual": sum(1 for q in all_px if q.zone == "manual"),
-        "total": len(all_px),
-        "removed": removed,
-        "ports": [(c.port, len(c.pixels), sorted(c.zones)) for c in chains],
-        "min_c2c": min_c2c,
-        "c_outer": c_o,
-        "c_inner": c_i,
-    }
-    return Layout(chains, log, stats, shapes, per_letter=per_letter)
+            for ch in lay.chains:
+                if ch.label_xy:
+                    lx, ly = ch.label_xy[0] * k + ox, oy - ch.label_xy[1] * k
+                    c.create_text(lx, ly, text=f"{p.port_prefix}{ch.port}", fill="#000",
+                                  font=("TkDefaultFont", 11, "bold"))
+
+        def redraw_modules(self):
+            c = self.mod_canvas
+            c.delete("all")
+            if not self.shapes or not self.shapes.polys:
+                c.create_text(24, 24, anchor="nw", fill="#555",
+                              text="Open a DXF file to estimate Sign Module placement & count.")
+                return
+            k, ox, oy = self.mk, self.mox, self.moy
+
+            def flat(coords):
+                out = []
+                for x, y in coords:
+                    out.append(x * k + ox)
+                    out.append(oy - y * k)
+                return out
+
+            for g in sorted(self.shapes.polys, key=lambda g: -g.area):
+                c.create_polygon(flat(g.exterior.coords), fill=SHAPE_FILL, outline=SHAPE_EDGE, width=1.2)
+                for h in g.interiors:
+                    c.create_polygon(flat(h.coords), fill=CANVAS_BG, outline=SHAPE_EDGE, width=1.2)
+
+            if not self.mod_result:
+                return
+            for mod in self.mod_result.modules:
+                c.create_polygon(flat(mod.poly.exterior.coords), fill=MOD_FILL, outline=MOD_EDGE, width=1.2)
+                cx, cy = mod.x * k + ox, oy - mod.y * k
+                c.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=MOD_EDGE, outline="")
+
+        def redraw_nest(self):
+            c = self.nest_canvas
+            c.delete("all")
+            if not self.nest_result or not self.nest_result.sheets:
+                c.create_text(24, 24, anchor="nw", fill="#555",
+                              text="Select letters on the left and click 'Nest Selected Letters'.")
+                return
+            k, ox, oy = self.nk, self.nox, self.noy
+            try:
+                gap_mm = float(self.nest_gap_var.get())
+            except ValueError:
+                gap_mm = 10.0
+            unit = self.nest_unit_var.get()
+            sw_txt = self.nest_w_var.get()
+            sh_txt = self.nest_h_var.get()
+            stride = self.nest_result.sheets[0].width_mm + max(100.0, gap_mm * 4)
+
+            def flat_shifted(coords, x_base):
+                out = []
+                for x, y in coords:
+                    out.append((x + x_base) * k + ox)
+                    out.append(oy - y * k)
+                return out
+
+            for sh in self.nest_result.sheets:
+                x_base = (sh.index - 1) * stride
+                frame = [(0.0, 0.0), (sh.width_mm, 0.0), (sh.width_mm, sh.height_mm), (0.0, sh.height_mm)]
+                c.create_polygon(flat_shifted(frame, x_base), fill="#f8fafc", outline=SHEET_EDGE, width=2)
+                c.create_text(x_base * k + ox + 6, oy - sh.height_mm * k - 12,
+                              text=f"Sheet {sh.index} ({sw_txt} x {sh_txt} {unit}) - {len(sh.parts)} part(s)",
+                              anchor="w", fill=SHEET_EDGE, font=("TkDefaultFont", 9, "bold"))
+                for part in sh.parts:
+                    c.create_polygon(flat_shifted(part.poly.exterior.coords, x_base),
+                                     fill=LASER_FILL, outline=LASER_EDGE, width=1.5)
+                    for h in part.poly.interiors:
+                        c.create_polygon(flat_shifted(h.coords, x_base),
+                                         fill="#f8fafc", outline=LASER_EDGE, width=1.2)
+                    cent = part.poly.centroid
+                    rot_lbl = f" [R{int(part.rot_deg)}]" if part.rot_deg else ""
+                    c.create_text((cent.x + x_base) * k + ox, oy - cent.y * k,
+                                  text=f"L{part.source_index + 1}{rot_lbl}", fill="#111",
+                                  font=("TkDefaultFont", 9, "bold"))
+
+    app = App()
+    app.mainloop()
+
+
+def run_cli(args, params: Params) -> int:
+    ss = load_shapes(args.dxf, params.input_units, params.flatten_tol, params.join_tol)
+    for line in ss.log:
+        print(line)
+    if not ss.polys:
+        return 2
+    lay = generate(ss.polys, params)
+    for line in lay.log:
+        print(line)
+    files = export_all(args.out, lay, params)
+    st = lay.stats
+    print(f"Border {st['outer']} | Fill {st['inner']} | Total {st['total']} | ports {st['ports']}")
+    for f in files:
+        print("wrote", f)
+    return 0
+
+
+def main(argv=None) -> int:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+
+    ap = argparse.ArgumentParser(description=APP_NAME)
+    ap.add_argument("dxf", nargs="?", help="DXF with closed letter outlines")
+    ap.add_argument("--out", help="headless mode: base name of the DXF to write")
+    ap.add_argument("--preset", help="JSON preset to start from")
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="override a parameter")
+    args = ap.parse_args(argv)
+
+    params = Params.load(args.preset) if args.preset else (Params() if args.out else load_last_params())
+    if args.set:
+        d = params.to_dict()
+        for item in args.set:
+            k, _, v = item.partition("=")
+            if k not in d:
+                ap.error(f"unknown parameter '{k}'")
+            d[k] = v if isinstance(d[k], str) else (v.lower() in ("1", "true", "yes", "on") if isinstance(d[k], bool) else float(v))
+        params = Params.from_dict(d)
+
+    if args.out:
+        if not args.dxf:
+            ap.error("--out needs an input DXF")
+        return run_cli(args, params)
+
+    try:
+        run_gui(params, args.dxf)
+    except Exception:
+        tb = traceback.format_exc()
+        sys.stderr.write(tb)
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(APP_NAME, f"Startup error:\n\n{tb[-1200:]}")
+            root.destroy()
+        except Exception:
+            pass
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
