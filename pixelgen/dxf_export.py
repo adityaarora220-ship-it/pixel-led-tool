@@ -1,15 +1,15 @@
-"""LedEdit-ready DXF export with mm / inches / ft unit support."""
+"""LedEdit-ready DXF export + Sign Module placement DXF + Laser Nesting DXF."""
 from __future__ import annotations
 
 import csv
-import math
 from pathlib import Path
 from typing import List, Tuple
 
 import ezdxf
 from ezdxf import units as ezunits
+from shapely.geometry import Polygon
 
-from .layout import Layout, PortChain, unit_to_mm
+from .layout import LaserNestResult, Layout, ModuleEstimateResult, PortChain
 from .params import Params
 
 LAYERS = {
@@ -21,12 +21,11 @@ LAYERS = {
     "WIRE_LINKED": 6,
     "PORT_LABELS": 7,
     "LETTER_OUTLINE": 8,
-    "SHEET_FRAME": 9,
 }
 
 
-def _export_scale_and_unit(p: Params) -> Tuple[float, int, str]:
-    u = (p.export_unit or "mm").lower()
+def _export_scale_and_unit(unit_name: str) -> Tuple[float, int, str]:
+    u = (unit_name or "mm").lower()
     if u in ("in", "inch", "inches"):
         return 1.0 / 25.4, ezunits.INCHES, "in"
     if u in ("ft", "foot", "feet"):
@@ -52,21 +51,9 @@ def _shift(layout: Layout, p: Params) -> Tuple[float, float]:
     return (min(xs), min(ys)) if xs else (0.0, 0.0)
 
 
-def _add_rect_module(msp, cx: float, cy: float, w: float, h: float, ang_deg: float, layer: str, r12: bool):
-    th = math.radians(ang_deg)
-    ca, sa = math.cos(th), math.sin(th)
-    hw, hh = w * 0.5, h * 0.5
-    corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
-    pts = [(cx + lx * ca - ly * sa, cy + lx * sa + ly * ca) for lx, ly in corners]
-    if r12:
-        msp.add_polyline2d(pts, close=True, dxfattribs={"layer": layer})
-    else:
-        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": layer})
-
-
 def _write(path: Path, chains: List[PortChain], layout: Layout, p: Params,
            shift: Tuple[float, float]) -> None:
-    scale, ez_unit, _ = _export_scale_and_unit(p)
+    scale, ez_unit, _ = _export_scale_and_unit(p.export_unit)
     doc = ezdxf.new(p.dxf_version)
     if p.dxf_version != "R12":
         doc.units = ez_unit
@@ -89,8 +76,6 @@ def _write(path: Path, chains: List[PortChain], layout: Layout, p: Params,
         for q, c in zip(ch.pixels, pts):
             lay = "LED_OUTER" if q.zone == "outer" else ("LED_MANUAL" if q.zone == "manual" else "LED_INNER")
             msp.add_circle(c, r, dxfattribs={"layer": lay})
-            if p.module_preset != "round":
-                _add_rect_module(msp, c[0], c[1], q.w_mm * scale, q.h_mm * scale, q.angle_deg, lay, r12)
 
         if not p.wiring_lines or not ch.label_xy:
             continue
@@ -128,32 +113,93 @@ def _write(path: Path, chains: List[PortChain], layout: Layout, p: Params,
                 else:
                     msp.add_lwpolyline(pl, close=True, dxfattribs={"layer": "LETTER_OUTLINE"})
 
-    if p.nesting_enabled and layout.sheets:
-        stride = (layout.sheets[0].width_mm + max(100.0, p.nest_gap * 4)) if layout.sheets else 0.0
-        for sh in layout.sheets:
-            if sh.width_mm > 0 and sh.height_mm > 0:
-                x0 = (sh.index - 1) * stride
-                rect = [S(x0, 0.0), S(x0 + sh.width_mm, 0.0),
-                        S(x0 + sh.width_mm, sh.height_mm), S(x0, sh.height_mm)]
-                if r12:
-                    msp.add_polyline2d(rect, close=True, dxfattribs={"layer": "SHEET_FRAME"})
-                else:
-                    msp.add_lwpolyline(rect, close=True, dxfattribs={"layer": "SHEET_FRAME"})
-
     doc.saveas(str(path))
 
 
+def export_sign_modules_dxf(out_path, shapes: List[Polygon], est: ModuleEstimateResult,
+                            export_unit: str = "mm", dxf_version: str = "R2000") -> Path:
+    """Export normal letters + fitted rectangular sign modules (no LED wiring)."""
+    out = Path(out_path)
+    scale, ez_unit, _ = _export_scale_and_unit(export_unit)
+    doc = ezdxf.new(dxf_version)
+    if dxf_version != "R12":
+        doc.units = ez_unit
+        doc.header["$MEASUREMENT"] = 1 if ez_unit == ezunits.MM else 0
+    doc.layers.add("LETTER_OUTLINE", color=8)
+    doc.layers.add("SIGN_MODULES", color=5)
+    msp = doc.modelspace()
+    r12 = dxf_version == "R12"
+
+    for g in shapes:
+        for ring in [g.exterior, *g.interiors]:
+            pts = [(x * scale, y * scale) for x, y in ring.coords[:-1]]
+            if r12:
+                msp.add_polyline2d(pts, close=True, dxfattribs={"layer": "LETTER_OUTLINE"})
+            else:
+                msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": "LETTER_OUTLINE"})
+
+    for mod in est.modules:
+        pts = [(x * scale, y * scale) for x, y in mod.poly.exterior.coords[:-1]]
+        if r12:
+            msp.add_polyline2d(pts, close=True, dxfattribs={"layer": "SIGN_MODULES"})
+        else:
+            msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": "SIGN_MODULES"})
+
+    doc.saveas(str(out))
+    return out
+
+
+def export_laser_nest_dxf(out_path, nest_res: LaserNestResult, export_unit: str = "mm",
+                          dxf_version: str = "R2000", gap_mm: float = 10.0) -> Path:
+    """Export nested laser-cut letters onto sheets in mm / inches / ft."""
+    out = Path(out_path)
+    scale, ez_unit, _ = _export_scale_and_unit(export_unit)
+    doc = ezdxf.new(dxf_version)
+    if dxf_version != "R12":
+        doc.units = ez_unit
+        doc.header["$MEASUREMENT"] = 1 if ez_unit == ezunits.MM else 0
+    doc.layers.add("LASER_CUT", color=7)
+    doc.layers.add("SHEET_BORDER", color=3)
+    msp = doc.modelspace()
+    r12 = dxf_version == "R12"
+
+    stride = ((nest_res.sheets[0].width_mm + max(100.0, gap_mm * 4)) if nest_res.sheets else 0.0)
+    for sh in nest_res.sheets:
+        x_base = (sh.index - 1) * stride
+        frame = [
+            (x_base * scale, 0.0),
+            ((x_base + sh.width_mm) * scale, 0.0),
+            ((x_base + sh.width_mm) * scale, sh.height_mm * scale),
+            (x_base * scale, sh.height_mm * scale),
+        ]
+        if r12:
+            msp.add_polyline2d(frame, close=True, dxfattribs={"layer": "SHEET_BORDER"})
+        else:
+            msp.add_lwpolyline(frame, close=True, dxfattribs={"layer": "SHEET_BORDER"})
+
+        for part in sh.parts:
+            for ring in [part.poly.exterior, *part.poly.interiors]:
+                pts = [((x + x_base) * scale, y * scale) for x, y in ring.coords[:-1]]
+                if r12:
+                    msp.add_polyline2d(pts, close=True, dxfattribs={"layer": "LASER_CUT"})
+                else:
+                    msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": "LASER_CUT"})
+
+    doc.saveas(str(out))
+    return out
+
+
 def write_csv(path: Path, layout: Layout, shift, p: Params) -> None:
-    scale, _, u_label = _export_scale_and_unit(p)
+    scale, _, u_label = _export_scale_and_unit(p.export_unit)
     sx, sy = shift
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["global_index", "port", "index_in_port", "zone", "shape", "sheet",
-                    "lenses", f"x_{u_label}", f"y_{u_label}"])
+        w.writerow(["global_index", "port", "index_in_port", "zone", "shape",
+                    f"x_{u_label}", f"y_{u_label}"])
         for c in layout.chains:
             for q in c.pixels:
-                w.writerow([q.gidx, q.port, q.idx, q.zone, q.shape + 1, q.sheet,
-                            q.lenses, f"{(q.x - sx) * scale:.4f}", f"{(q.y - sy) * scale:.4f}"])
+                w.writerow([q.gidx, q.port, q.idx, q.zone, q.shape + 1,
+                            f"{(q.x - sx) * scale:.4f}", f"{(q.y - sy) * scale:.4f}"])
 
 
 def export_all(out_path, layout: Layout, p: Params) -> List[Path]:
@@ -161,7 +207,6 @@ def export_all(out_path, layout: Layout, p: Params) -> List[Path]:
     stem, folder = out.stem, out.parent
     shift = _shift(layout, p)
     written: List[Path] = []
-    notes: List[str] = []
 
     if p.export_combined:
         f = folder / f"{stem}.dxf"
@@ -187,5 +232,4 @@ def export_all(out_path, layout: Layout, p: Params) -> List[Path]:
         write_csv(f, layout, shift, p)
         written.append(f)
 
-    layout.log.extend(notes)
     return written
