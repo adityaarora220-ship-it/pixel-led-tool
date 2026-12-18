@@ -1,4 +1,4 @@
-"""Pixel placement engine.
+"""Pixel placement engine (Workspace 1).
 
 Zones
 -----
@@ -10,6 +10,9 @@ INNER  : hex / grid / concentric fill inside the region that starts one module +
 
 Then too-close pixels are removed (border has priority), pixels are ordered into
 wiring chains and split into ports.
+
+Manual editing (Add / Move / Delete) is stored as a list of ManualOp and replayed on top of
+the generated layout by apply_manual_ops(), so undo / redo / reset are just list operations.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import shapely
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 from shapely.geometry.polygon import orient
 
 from .params import Params
@@ -182,16 +185,24 @@ def sample_ring(coords: Sequence[XY], pitch: float, min_pitch: float,
 
 
 # ----------------------------------------------------------------------------- zones
-def outer_rings_for_shape(poly: Polygon, c_o: float, pitch: float, min_c2c: float,
-                          corner_angle: float) -> List[List[XY]]:
+def _outer_ring_coords(poly: Polygon, c_o: float) -> List[List[XY]]:
+    """Closed centre-line rings (outer boundary + counters) of the border row."""
     region = poly.buffer(-c_o, quad_segs=QUAD, join_style="round")
     rings: List[List[XY]] = []
     for part in iter_polygons(region):
         part = orient(part, 1.0)          # exterior CCW, holes CW -> consistent flow
         for ring in [part.exterior, *part.interiors]:
-            pts = sample_ring(list(ring.coords), pitch, min_c2c, corner_angle)
-            if pts:
-                rings.append(pts)
+            rings.append(list(ring.coords))
+    return rings
+
+
+def outer_rings_for_shape(poly: Polygon, c_o: float, pitch: float, min_c2c: float,
+                          corner_angle: float) -> List[List[XY]]:
+    rings: List[List[XY]] = []
+    for coords in _outer_ring_coords(poly, c_o):
+        pts = sample_ring(coords, pitch, min_c2c, corner_angle)
+        if pts:
+            rings.append(pts)
     return rings
 
 
@@ -329,6 +340,89 @@ def order_inner(units: List[Unit], pattern: str, mode: str, cur: XY) -> List[XY]
     return out
 
 
+# ----------------------------------------------------------------------------- pitch <-> count
+def _solve_pitch(count_fn, target: int, pmin: float, guess: float) -> Tuple[float, int]:
+    """Finds the pitch whose pixel count is closest to `target` (count falls as pitch grows)."""
+    best: List = []
+
+    def cnt(pitch: float) -> int:
+        c = int(count_fn(pitch))
+        key = (abs(c - target), pitch)
+        if not best or key < best[0]:
+            best[:] = [key, pitch, c]
+        return c
+
+    lo, hi = max(pmin, guess / 2.0), max(guess * 2.0, pmin * 1.01)
+    c_lo = cnt(lo)
+    tries = 0
+    while c_lo < target and lo > pmin + 1e-9 and tries < 6:
+        lo = max(pmin, lo / 2.0)
+        c_lo = cnt(lo)
+        tries += 1
+    c_hi = cnt(hi)
+    tries = 0
+    while c_hi > target and tries < 8:
+        hi *= 2.0
+        c_hi = cnt(hi)
+        tries += 1
+    for _ in range(18):
+        mid = (lo + hi) / 2.0
+        c = cnt(mid)
+        if c == target:
+            break
+        if c > target:
+            lo = mid
+        else:
+            hi = mid
+    return best[1], best[2]
+
+
+# ----------------------------------------------------------------------------- stats / labels
+def make_stats(chains: List["PortChain"], shapes: List[Polygon]) -> Dict:
+    per_shape = [{"outer": 0, "inner": 0} for _ in shapes]
+    n_out = n_in = 0
+    for c in chains:
+        for q in c.pixels:
+            if 0 <= q.shape < len(per_shape):
+                per_shape[q.shape][q.zone] += 1
+            if q.zone == "outer":
+                n_out += 1
+            else:
+                n_in += 1
+    return {
+        "outer": n_out, "inner": n_in, "total": n_out + n_in,
+        "ports": [(c.port, len(c.pixels), sorted(c.zones)) for c in chains],
+        "per_shape": per_shape,
+    }
+
+
+def finish_chains(chains: List["PortChain"], shapes: List[Polygon], p: Params) -> None:
+    """Numbers every pixel (idx per port, gidx overall) and places the port labels."""
+    cents = [_center_point(g) for g in shapes]
+    dx, dy = p.outer_map_dx, p.outer_map_dy
+    placed: List[XY] = []
+    g_i = 0
+    for ch in chains:
+        if not ch.pixels:
+            continue
+        f = ch.pixels[0]
+        phys = (f.x - dx, f.y - dy) if f.zone == "outer" else (f.x, f.y)   # un-shifted position
+        cx, cy = cents[f.shape] if 0 <= f.shape < len(cents) else phys
+        vx, vy = phys[0] - cx, phys[1] - cy
+        n = math.hypot(vx, vy)
+        vx, vy = (vx / n, vy / n) if n > 1e-9 else (-1.0, 0.0)
+        lx, ly = f.x + vx * p.label_offset, f.y + vy * p.label_offset
+        for _ in range(12):                  # keep port labels from sitting on top of each other
+            if all(math.hypot(lx - ax, ly - ay) >= 3 * p.label_height for ax, ay in placed):
+                break
+            lx, ly = lx + vx * 2 * p.label_height, ly + vy * 2 * p.label_height
+        placed.append((lx, ly))
+        ch.label_xy = (lx, ly)
+        for k, q in enumerate(ch.pixels, 1):
+            g_i += 1
+            q.port, q.idx, q.gidx = ch.port, k, g_i
+
+
 # ----------------------------------------------------------------------------- main
 def _split(seq: list, max_n: int) -> List[list]:
     if max_n and max_n > 0 and len(seq) > max_n:
@@ -363,8 +457,41 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
     if est > MAX_PIXELS:
         raise ValueError(f"About {est:,.0f} pixels would be generated (limit {MAX_PIXELS:,}). "
                          f"Check 'Input units' and the pitch values.")
+
     allb = np.array([s.bounds for s in shapes])
     anchor = (float(allb[:, 0].min()), float(allb[:, 1].min()))
+
+    # ---- optional: solve the pitches from target counts ----------------------------
+    if p.outer_enabled and p.outer_target > 0:
+        coords_all = [c for g in shapes for c in _outer_ring_coords(g, c_o)]
+        total_len = sum(float(np.hypot(*np.diff(np.asarray(c), axis=0).T).sum()) for c in coords_all)
+        if total_len > 0:
+            ca = p.corner_angle if p.outer_corners else 0.0
+            o_pitch, got = _solve_pitch(
+                lambda pt: sum(len(sample_ring(c, pt, min_c2c, ca)) for c in coords_all),
+                int(p.outer_target), min_c2c, max(min_c2c, total_len / p.outer_target))
+            log.append(f"Border target {p.outer_target}: pitch set to {o_pitch:.2f} mm -> {got} pixels.")
+            if got < p.outer_target * 0.98:
+                log.append(f"  (cannot reach the target - modules would be closer than {min_c2c:g} mm)")
+    if p.inner_enabled and p.inner_target > 0:
+        regions = [g.buffer(-c_i, quad_segs=QUAD, join_style="round") for g in shapes]
+        area = sum(r.area for r in regions)
+        if area > 0:
+            dens = 1.0 if p.inner_pattern != "hex" else 0.866
+
+            def inner_count(pt: float) -> int:
+                if p.inner_pattern == "rings":
+                    return sum(len(u.pts) for g in shapes for u in ring_units(g, c_i, pt, min_c2c))
+                return sum(len(u.pts) for r in regions
+                           for u in lattice_units(r, pt, p.inner_pattern, p.inner_angle, anchor))
+
+            i_pitch, got = _solve_pitch(inner_count, int(p.inner_target), min_c2c,
+                                        max(min_c2c, math.sqrt(area / (dens * p.inner_target))))
+            log.append(f"Fill target {p.inner_target}: pitch set to {i_pitch:.2f} mm -> {got} pixels.")
+            if got < p.inner_target * 0.98:
+                log.append(f"  (cannot reach the target - modules would be closer than {min_c2c:g} mm)")
+        else:
+            log.append("Fill target ignored - the fill region is empty (strokes too narrow).")
 
     index = PointIndex(min_c2c)
     removed = {"outer": 0, "inner": 0}
@@ -480,42 +607,154 @@ def generate(shapes: List[Polygon], p: Params) -> Layout:
             chains.append(PortChain(next_port, part))
             next_port += 1
 
-    # ---- numbering + labels + map offsets ----------------------------------------
-    cents = [_center_point(g) for g in shapes]
-    g_i = 0
-    placed: List[XY] = []
-    for ch in chains:
-        f = ch.pixels[0]
-        vx, vy = f.x - cents[f.shape][0], f.y - cents[f.shape][1]
-        n = math.hypot(vx, vy)
-        vx, vy = (vx / n, vy / n) if n > 1e-9 else (-1.0, 0.0)
-        lx, ly = f.x + vx * p.label_offset, f.y + vy * p.label_offset
-        for _ in range(12):                  # keep port labels from sitting on top of each other
-            if all(math.hypot(lx - ax, ly - ay) >= 3 * p.label_height for ax, ay in placed):
-                break
-            lx, ly = lx + vx * 2 * p.label_height, ly + vy * 2 * p.label_height
-        placed.append((lx, ly))
-        ch.label_xy = (lx, ly)
-        for k, q in enumerate(ch.pixels, 1):
-            g_i += 1
-            q.port, q.idx, q.gidx = ch.port, k, g_i
-
+    # ---- optional map offset for the border zone ------------------------------------
     if p.outer_map_dx or p.outer_map_dy:
         for ch in chains:
-            if ch.pixels[0].zone == "outer":
-                lx, ly = ch.label_xy
-                ch.label_xy = (lx + p.outer_map_dx, ly + p.outer_map_dy)
             for q in ch.pixels:
                 if q.zone == "outer":
                     q.x += p.outer_map_dx
                     q.y += p.outer_map_dy
         log.append(f"Border zone shifted by ({p.outer_map_dx:g}, {p.outer_map_dy:g}) mm in the exported map.")
 
-    n_out = sum(1 for c in chains for q in c.pixels if q.zone == "outer")
-    n_in = sum(1 for c in chains for q in c.pixels if q.zone == "inner")
-    stats = {
-        "outer": n_out, "inner": n_in, "total": n_out + n_in,
-        "removed": removed, "ports": [(c.port, len(c.pixels), sorted(c.zones)) for c in chains],
-        "min_c2c": min_c2c, "c_outer": c_o, "c_inner": c_i,
-    }
+    finish_chains(chains, shapes, p)
+    stats = make_stats(chains, shapes)
+    stats.update({
+        "removed": removed, "min_c2c": min_c2c, "c_outer": c_o, "c_inner": c_i,
+        "outer_pitch": o_pitch, "inner_pitch": i_pitch,
+        "manual": {"added": 0, "deleted": 0, "moved": 0, "skipped": 0},
+    })
+    return Layout(chains, log, stats, shapes)
+
+
+# ----------------------------------------------------------------------------- manual editing
+@dataclass
+class ManualOp:
+    """One manual edit, expressed in the coordinates shown on screen.
+
+    add   : new pixel at (x, y) in `zone`
+    del   : delete the pixel nearest to (x, y)
+    move  : move the pixel nearest to (x, y) to (x2, y2) (it keeps its place in the wiring order)
+    """
+    kind: str                 # "add" | "del" | "move"
+    x: float
+    y: float
+    zone: str = "outer"
+    x2: float = 0.0
+    y2: float = 0.0
+
+
+def _shape_index(shapes: List[Polygon], x: float, y: float) -> int:
+    if not shapes:
+        return 0
+    pt = Point(x, y)
+    best, bd = 0, float("inf")
+    for i, g in enumerate(shapes):
+        if g.contains(pt):
+            return i
+        dist = g.distance(pt)
+        if dist < bd:
+            best, bd = i, dist
+    return best
+
+
+def nearest_pixel(layout: Layout, x: float, y: float, tol: float) -> Optional[Pixel]:
+    """The pixel closest to (x, y) within tol (mm), or None."""
+    pixels = layout.pixels
+    if not pixels:
+        return None
+    arr = np.array([(q.x, q.y) for q in pixels])
+    d = np.hypot(arr[:, 0] - x, arr[:, 1] - y)
+    k = int(d.argmin())
+    return pixels[k] if d[k] <= tol else None
+
+
+def _insert_cheapest(chains: List[PortChain], q: Pixel, first_port: int) -> None:
+    """Puts q into the chain/position of its zone where it adds the least wire."""
+    best = None
+    for ci, c in enumerate(chains):
+        pts = c.pixels
+        if not any(r.zone == q.zone for r in pts):
+            continue
+        n = len(pts)
+        for i in range(n + 1):
+            prev = pts[i - 1] if i > 0 else None
+            nxt = pts[i] if i < n else None
+            if not ((prev is not None and prev.zone == q.zone) or (nxt is not None and nxt.zone == q.zone)):
+                continue
+            if prev is not None and nxt is not None:
+                cost = (math.hypot(prev.x - q.x, prev.y - q.y) + math.hypot(nxt.x - q.x, nxt.y - q.y)
+                        - math.hypot(prev.x - nxt.x, prev.y - nxt.y))
+            elif prev is not None:
+                cost = math.hypot(prev.x - q.x, prev.y - q.y)
+            else:
+                cost = math.hypot(nxt.x - q.x, nxt.y - q.y)
+            if best is None or cost < best[0]:
+                best = (cost, ci, i)
+    if best is None:                           # no chain for this zone yet -> start a new port
+        port = max([c.port for c in chains], default=first_port - 1) + 1
+        chains.append(PortChain(port, [q]))
+    else:
+        chains[best[1]].pixels.insert(best[2], q)
+
+
+def apply_manual_ops(layout: Layout, ops: Sequence[ManualOp], p: Params) -> Layout:
+    """Returns a NEW layout = generated layout + manual edits (the input is never modified)."""
+    chains = [PortChain(c.port, [Pixel(q.x, q.y, q.zone, q.shape) for q in c.pixels])
+              for c in layout.chains]
+    shapes = layout.shapes
+    log = list(layout.log)
+    tol = max(1.0, p.module_dia * 0.5)
+    counts = {"added": 0, "deleted": 0, "moved": 0, "skipped": 0}
+    cache: Dict[int, np.ndarray] = {}
+
+    def find(x, y):
+        best = None
+        for ci, c in enumerate(chains):
+            if not c.pixels:
+                continue
+            arr = cache.get(ci)
+            if arr is None or len(arr) != len(c.pixels):
+                arr = cache[ci] = np.array([(q.x, q.y) for q in c.pixels])
+            dd = np.hypot(arr[:, 0] - x, arr[:, 1] - y)
+            k = int(dd.argmin())
+            if dd[k] <= tol and (best is None or dd[k] < best[0]):
+                best = (float(dd[k]), ci, k)
+        return None if best is None else (best[1], best[2])
+
+    def phys(zone, x, y):
+        return (x - p.outer_map_dx, y - p.outer_map_dy) if zone == "outer" else (x, y)
+
+    for op in ops:
+        if op.kind == "add":
+            sx, sy = phys(op.zone, op.x, op.y)
+            _insert_cheapest(chains, Pixel(op.x, op.y, op.zone, _shape_index(shapes, sx, sy)),
+                             max(1, int(p.outer_first_port)))
+            cache.clear()
+            counts["added"] += 1
+            continue
+        hit = find(op.x, op.y)
+        if hit is None:
+            counts["skipped"] += 1
+            continue
+        ci, k = hit
+        if op.kind == "del":
+            del chains[ci].pixels[k]
+            if not chains[ci].pixels:
+                chains.pop(ci)
+            cache.clear()
+            counts["deleted"] += 1
+        elif op.kind == "move":
+            q = chains[ci].pixels[k]
+            q.x, q.y = op.x2, op.y2
+            sx, sy = phys(q.zone, q.x, q.y)
+            q.shape = _shape_index(shapes, sx, sy)
+            cache.pop(ci, None)
+            counts["moved"] += 1
+
+    finish_chains(chains, shapes, p)
+    stats = dict(layout.stats)
+    stats.update(make_stats(chains, shapes))
+    stats["manual"] = counts
+    if counts["skipped"]:
+        log.append(f"{counts['skipped']} manual edit(s) no longer match a pixel and were ignored.")
     return Layout(chains, log, stats, shapes)
