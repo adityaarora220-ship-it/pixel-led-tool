@@ -1,18 +1,66 @@
-"""Parameter model + UI field spec.
+"""Parameter models + UI field specs.
 
-One source of truth for the GUI (auto-built from FIELDS), the CLI (--set key=value)
-and preset files (JSON).  All lengths are millimetres.
+One source of truth for the GUI (auto-built from the *FIELDS lists), the CLI
+(--set key=value) and preset files (JSON).  All lengths are millimetres unless a
+field says otherwise.
+
+Three parameter sets, one per workspace:
+    Params        Workspace 1  Pixel LED layout   (border + fill -> LedEdit DXF)
+    ModuleParams  Workspace 2  Module placement   (rectangular lens modules)
+    NestParams    Workspace 3  Laser sheet nesting
 """
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, asdict, fields
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 
+# --------------------------------------------------------------------------- shared (de)serialisation
+class _Serializable:
+    """to_dict / from_dict / save / load for the flat parameter dataclasses."""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict):
+        base = cls()
+        for f in fields(cls):
+            if f.name in d:
+                default = getattr(base, f.name)
+                v = d[f.name]
+                try:
+                    if isinstance(default, bool):
+                        v = bool(v)
+                    elif isinstance(default, int):
+                        v = int(float(v))
+                    elif isinstance(default, float):
+                        v = float(v)
+                    else:
+                        v = str(v)
+                except (TypeError, ValueError):
+                    continue
+                setattr(base, f.name, v)
+        return base
+
+    def save(self, path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        # accept both a flat preset and the combined settings file written by save_settings()
+        if isinstance(data.get("layout"), dict) or isinstance(data.get("modules"), dict):
+            section = {"Params": "layout", "ModuleParams": "modules", "NestParams": "nest"}[cls.__name__]
+            data = data.get(section, {})
+        return cls.from_dict(data)
+
+
+# --------------------------------------------------------------------------- Workspace 1
 @dataclass
-class Params:
+class Params(_Serializable):
     # ---- Input ----------------------------------------------------------
     input_units: str = "auto"      # auto | mm | cm | inch | m
     flatten_tol: float = 0.05      # curve -> polyline tolerance (mm)
@@ -26,6 +74,7 @@ class Params:
     # ---- Outer border ---------------------------------------------------
     outer_enabled: bool = True
     outer_pitch: float = 20.0      # target centre-to-centre along the border
+    outer_target: int = 0          # >0: solve the pitch so the border has about this many pixels
     outer_corners: bool = True     # force a pixel on every sharp corner
     corner_angle: float = 40.0     # turning angle that counts as a "sharp corner"
 
@@ -33,6 +82,7 @@ class Params:
     inner_enabled: bool = True
     inner_pattern: str = "hex"     # hex | grid | rings
     inner_pitch: float = 40.0
+    inner_target: int = 0          # >0: solve the pitch so the fill has about this many pixels
     inner_angle: float = 0.0       # lattice rotation (deg)
     zone_gap: float = 6.0          # clear gap border modules <-> fill modules
     inner_order: str = "rows"      # rows (serpentine) | nearest
@@ -62,42 +112,74 @@ class Params:
     move_to_origin: bool = True
     write_csv: bool = True
 
-    # -- helpers ----------------------------------------------------------
-    def to_dict(self) -> dict:
-        return asdict(self)
 
-    @classmethod
-    def from_dict(cls, d: dict) -> "Params":
-        base = cls()
-        for f in fields(cls):
-            if f.name in d:
-                default = getattr(base, f.name)
-                v = d[f.name]
-                try:
-                    if isinstance(default, bool):
-                        v = bool(v)
-                    elif isinstance(default, int):
-                        v = int(float(v))
-                    elif isinstance(default, float):
-                        v = float(v)
-                    else:
-                        v = str(v)
-                except (TypeError, ValueError):
-                    continue
-                setattr(base, f.name, v)
-        return base
-
-    def save(self, path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-
-    @classmethod
-    def load(cls, path) -> "Params":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+# --------------------------------------------------------------------------- Workspace 2
+# name -> (long side mm, short side mm, lenses)
+MODULE_PRESETS: Dict[str, Optional[Tuple[float, float, int]]] = {
+    "13x60 mm (3 Lenses)": (60.0, 13.0, 3),
+    "50x50 mm (4 Lenses)": (50.0, 50.0, 4),
+    "10x30 mm (3 Lenses Mini Module)": (30.0, 10.0, 3),
+    "Custom": None,
+}
 
 
 @dataclass
+class ModuleParams(_Serializable):
+    preset: str = "13x60 mm (3 Lenses)"
+    mod_length: float = 60.0       # long side
+    mod_width: float = 13.0        # short side
+    lenses: int = 3
+    orientation: str = "auto"      # auto | horizontal | vertical
+    wall_margin: float = 15.0      # letter wall -> module edge
+    module_gap: float = 5.0        # gap between modules along the module's long axis
+    row_gap: float = 8.0           # gap between rows (across the long axis)
+    filled: bool = True            # filled vs outline / hollow display
+    show_lenses: bool = True
+    show_margin: bool = True       # dashed wall-margin line
+    export_lenses: bool = True
+    export_outline: bool = True
+    export_csv: bool = True
+    move_to_origin: bool = True
+    dxf_version: str = "R2000"
+
+
+# --------------------------------------------------------------------------- Workspace 3
+UNIT_TO_MM = {"mm": 1.0, "in": 25.4, "ft": 304.8}
+
+# name -> (unit, width, height)
+SHEET_PRESETS: Dict[str, Optional[Tuple[str, float, float]]] = {
+    "4 x 8 ft": ("ft", 4.0, 8.0),
+    "4 x 4 ft": ("ft", 4.0, 4.0),
+    "2 x 4 ft": ("ft", 2.0, 4.0),
+    "24 x 48 in": ("in", 24.0, 48.0),
+    "1220 x 2440 mm": ("mm", 1220.0, 2440.0),
+    "600 x 400 mm": ("mm", 600.0, 400.0),
+    "Custom": None,
+}
+
+
+@dataclass
+class NestParams(_Serializable):
+    sheet_preset: str = "4 x 8 ft"
+    sheet_unit: str = "ft"         # mm | in | ft   (unit of sheet_w / sheet_h)
+    sheet_w: float = 4.0
+    sheet_h: float = 8.0
+    edge_margin: float = 10.0      # mm
+    letter_gap: float = 5.0        # mm
+    allow_rotate: bool = True      # allow 90 degree rotation
+    show_labels: bool = True
+    export_sheet: bool = True      # sheet + margin rectangles on their own layer
+    dxf_version: str = "R2000"
+
+    def sheet_mm(self) -> Tuple[float, float]:
+        f = UNIT_TO_MM.get(self.sheet_unit, 1.0)
+        return self.sheet_w * f, self.sheet_h * f
+
+
+# --------------------------------------------------------------------------- UI field spec
+@dataclass
 class Field:
-    tab: str
+    tab: str                       # tab name (Workspace 1) or section heading (Workspaces 2/3)
     name: str
     label: str
     kind: str                      # float | int | bool | choice
@@ -107,7 +189,6 @@ class Field:
     hi: Optional[float] = None
 
 
-YESNO = ()
 FIELDS = [
     # ---------------- Module ----------------
     Field("Module", "module_dia", "Module diameter (mm)", "float",
@@ -127,6 +208,8 @@ FIELDS = [
     Field("Outer border", "outer_enabled", "Enable outer border", "bool"),
     Field("Outer border", "outer_pitch", "Border pitch (mm)", "float",
           "Target centre-to-centre spacing along the border.", (), 1, 500),
+    Field("Outer border", "outer_target", "Border target count (0 = use pitch)", "int",
+          "Solves the pitch automatically so the whole border has about this many pixels.", (), 0, 100000),
     Field("Outer border", "outer_corners", "Pixel on sharp corners", "bool",
           "Forces a module on every sharp corner so the outline looks closed."),
     Field("Outer border", "corner_angle", "Corner angle (deg)", "float",
@@ -138,6 +221,8 @@ FIELDS = [
           (("hex", "Hex (staggered)"), ("grid", "Grid (square)"), ("rings", "Concentric rings"))),
     Field("Inner fill", "inner_pitch", "Fill pitch (mm)", "float",
           "Centre-to-centre spacing of the fill pixels.", (), 1, 500),
+    Field("Inner fill", "inner_target", "Fill target count (0 = use pitch)", "int",
+          "Solves the pitch automatically so the whole fill has about this many pixels.", (), 0, 100000),
     Field("Inner fill", "inner_angle", "Lattice angle (deg)", "float",
           "Rotates the hex/grid lattice (e.g. 90 swaps rows and columns).", (), -180, 180),
     Field("Inner fill", "zone_gap", "Border <-> fill gap (mm)", "float",
@@ -189,3 +274,65 @@ FIELDS = [
     Field("Export", "move_to_origin", "Move drawing to origin (0,0)", "bool"),
     Field("Export", "write_csv", "Also write CSV of pixel positions", "bool"),
 ]
+
+_DXF_CHOICES = (("R12", "R12 (AC1009)"), ("R2000", "R2000 (AC1015)"), ("R2004", "R2004"), ("R2010", "R2010"))
+
+MODULE_FIELDS = [
+    Field("Module type", "preset", "Preset", "choice",
+          "Pick a ready-made module or 'Custom' and type the size yourself.",
+          tuple((k, k) for k in MODULE_PRESETS)),
+    Field("Module type", "mod_length", "Module length (mm)", "float", "Long side of the module.", (), 1, 500),
+    Field("Module type", "mod_width", "Module width (mm)", "float", "Short side of the module.", (), 1, 500),
+    Field("Module type", "lenses", "Lenses per module", "int",
+          "Used for the exact lens count (modules x lenses).", (), 1, 64),
+    Field("Layout", "orientation", "Orientation", "choice",
+          "Auto = best orientation per letter, the other orientation fills what is left.",
+          (("auto", "Auto"), ("horizontal", "Horizontal"), ("vertical", "Vertical"))),
+    Field("Layout", "wall_margin", "Wall margin (mm)", "float",
+          "Clear distance from the letter wall to the module edge.", (), 0, 200),
+    Field("Layout", "module_gap", "Module gap (mm)", "float",
+          "Gap between neighbouring modules along the row.", (), 0, 200),
+    Field("Layout", "row_gap", "Row gap (mm)", "float",
+          "Gap between rows of modules.", (), 0, 200),
+    Field("Display", "filled", "Filled modules (off = hollow outline)", "bool"),
+    Field("Display", "show_lenses", "Show lenses", "bool"),
+    Field("Display", "show_margin", "Show wall-margin line", "bool"),
+    Field("Export", "dxf_version", "DXF version", "choice", "", _DXF_CHOICES),
+    Field("Export", "export_lenses", "Draw lens circles", "bool"),
+    Field("Export", "export_outline", "Include letter outline", "bool"),
+    Field("Export", "export_csv", "Also write CSV (counts + positions)", "bool"),
+    Field("Export", "move_to_origin", "Move drawing to origin (0,0)", "bool"),
+]
+
+NEST_FIELDS = [
+    Field("Sheet", "sheet_preset", "Sheet preset", "choice", "",
+          tuple((k, k) for k in SHEET_PRESETS)),
+    Field("Sheet", "sheet_unit", "Sheet units", "choice", "Unit of the width / height below.",
+          (("mm", "mm"), ("in", "inches"), ("ft", "ft"))),
+    Field("Sheet", "sheet_w", "Sheet width", "float", "", (), 0.001, 1e6),
+    Field("Sheet", "sheet_h", "Sheet height", "float", "", (), 0.001, 1e6),
+    Field("Nesting", "edge_margin", "Edge margin (mm)", "float",
+          "Keep-out band along every sheet edge.", (), 0, 1000),
+    Field("Nesting", "letter_gap", "Letter gap (mm)", "float",
+          "Minimum distance between letter bounding boxes.", (), 0, 1000),
+    Field("Nesting", "allow_rotate", "Allow 90\u00b0 rotation", "bool"),
+    Field("Nesting", "show_labels", "Show letter numbers in preview", "bool"),
+    Field("Export", "dxf_version", "DXF version", "choice", "", _DXF_CHOICES),
+    Field("Export", "export_sheet", "Include sheet outline layer", "bool"),
+]
+
+
+# --------------------------------------------------------------------------- combined settings file
+def save_settings(path, p: Params, m: ModuleParams, n: NestParams) -> None:
+    data = {"layout": p.to_dict(), "modules": m.to_dict(), "nest": n.to_dict()}
+    Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def load_settings(path) -> Tuple[Params, ModuleParams, NestParams]:
+    """Reads a combined settings file; a flat Workspace-1 preset is accepted too."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if any(k in data for k in ("layout", "modules", "nest")):
+        return (Params.from_dict(data.get("layout", {})),
+                ModuleParams.from_dict(data.get("modules", {})),
+                NestParams.from_dict(data.get("nest", {})))
+    return Params.from_dict(data), ModuleParams(), NestParams()
