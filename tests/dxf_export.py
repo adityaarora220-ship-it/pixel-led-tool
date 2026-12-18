@@ -1,4 +1,10 @@
-"""LedEdit-ready DXF export.
+"""DXF / CSV export for all three workspaces.
+
+Workspace 1 - LedEdit-ready lamp diagram (export_all)
+Workspace 2 - module layout: rectangles + lens circles (export_modules_dxf)
+Workspace 3 - laser nesting: cut layers per sheet (export_nest_dxf)
+
+LedEdit-ready DXF (Workspace 1):
 
 Per the LedEdit-K manual a "connected" lighting diagram is:
     * one CIRCLE per lamp (centre = lamp position),
@@ -18,7 +24,9 @@ import ezdxf
 from ezdxf import units as ezunits
 
 from .layout import Layout, PortChain, iter_polygons
-from .params import Params
+from .modules import ModuleLayout, lens_centres
+from .nesting import NestResult
+from .params import ModuleParams, NestParams, Params
 
 # layer name -> AutoCAD colour index
 LAYERS = {
@@ -151,4 +159,108 @@ def export_all(out_path, layout: Layout, p: Params) -> List[Path]:
         written.append(f)
 
     layout.log.extend(notes)
+    return written
+
+
+# =============================================================================== shared helpers
+def _ring(msp, pts, layer: str, r12: bool) -> None:
+    """Closed polyline from a list of (x, y)."""
+    if r12:
+        msp.add_polyline2d(pts, close=True, dxfattribs={"layer": layer})
+    else:
+        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": layer})
+
+
+def _new_doc(version: str, layers: Dict[str, int]):
+    doc = ezdxf.new(version)
+    if version != "R12":
+        doc.units = ezunits.MM
+        doc.header["$MEASUREMENT"] = 1
+    for name, aci in layers.items():
+        doc.layers.add(name, color=aci)
+    return doc
+
+
+# =============================================================================== Workspace 2
+MODULE_LAYERS = {"MODULES": 4, "MODULES_FLAGGED": 1, "LENSES": 2, "LETTER_OUTLINE": 8}
+
+
+def export_modules_dxf(out_path, layout: ModuleLayout, mp: ModuleParams) -> List[Path]:
+    """Module layout: one closed polyline per module (+ lens circles, letter outline, CSV counts)."""
+    out = Path(out_path)
+    stem, folder = out.stem, out.parent
+    r12 = mp.dxf_version == "R12"
+    sx = sy = 0.0
+    if mp.move_to_origin and layout.shapes:
+        sx = min(g.bounds[0] for g in layout.shapes)
+        sy = min(g.bounds[1] for g in layout.shapes)
+
+    doc = _new_doc(mp.dxf_version, MODULE_LAYERS)
+    msp = doc.modelspace()
+    for m in layout.modules:
+        x0, y0 = m.cx - m.w / 2 - sx, m.cy - m.h / 2 - sy
+        pts = [(x0, y0), (x0 + m.w, y0), (x0 + m.w, y0 + m.h), (x0, y0 + m.h)]
+        _ring(msp, pts, "MODULES_FLAGGED" if m.flag else "MODULES", r12)
+        if mp.export_lenses:
+            centres, dia = lens_centres(m, mp.lenses)
+            for cx, cy in centres:
+                msp.add_circle((cx - sx, cy - sy), dia / 2, dxfattribs={"layer": "LENSES"})
+    if mp.export_outline:
+        for g in layout.shapes:
+            for ring in [g.exterior, *g.interiors]:
+                _ring(msp, [(x - sx, y - sy) for x, y in ring.coords[:-1]], "LETTER_OUTLINE", r12)
+    dxf = folder / f"{stem}.dxf"
+    doc.saveas(str(dxf))
+    written = [dxf]
+
+    if mp.export_csv:
+        f = folder / f"{stem}_counts.csv"
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["letter", "modules", "lenses"])
+            for i, row in enumerate(layout.stats.get("per_shape", []), 1):
+                w.writerow([i, row["modules"], row["lenses"]])
+            if layout.stats.get("unassigned"):
+                w.writerow(["outside letters", layout.stats["unassigned"], layout.stats["unassigned"] * mp.lenses])
+            w.writerow(["TOTAL", layout.stats.get("modules", 0), layout.stats.get("lenses", 0)])
+        written.append(f)
+        f = folder / f"{stem}_modules.csv"
+        with open(f, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["id", "letter", "x_mm", "y_mm", "width_mm", "height_mm", "orientation", "lenses", "flag"])
+            for k, m in enumerate(layout.modules, 1):
+                w.writerow([k, m.shape + 1 if m.shape >= 0 else "", f"{m.cx - sx:.3f}", f"{m.cy - sy:.3f}",
+                            f"{m.w:.3f}", f"{m.h:.3f}", m.orient, mp.lenses, m.flag])
+        written.append(f)
+    return written
+
+
+# =============================================================================== Workspace 3
+NEST_LAYERS = {"CUT_OUTER": 1, "CUT_INNER": 5, "SHEET": 8}
+
+
+def export_nest_dxf(out_path, result: NestResult, np_: NestParams) -> List[Path]:
+    """One DXF per sheet; outer contours on CUT_OUTER, counters on CUT_INNER (cut inner first)."""
+    out = Path(out_path)
+    stem, folder = out.stem, out.parent
+    r12 = np_.dxf_version == "R12"
+    written: List[Path] = []
+    multi = len(result.sheets) > 1
+    for sh in result.sheets:
+        doc = _new_doc(np_.dxf_version, NEST_LAYERS)
+        msp = doc.modelspace()
+        if np_.export_sheet:
+            _ring(msp, [(0, 0), (sh.width, 0), (sh.width, sh.height), (0, sh.height)], "SHEET", r12)
+            m = result.margin
+            if m > 0:
+                _ring(msp, [(m, m), (sh.width - m, m), (sh.width - m, sh.height - m), (m, sh.height - m)],
+                      "SHEET", r12)
+        for pl in sh.placements:
+            for part in iter_polygons(pl.poly):
+                _ring(msp, list(part.exterior.coords)[:-1], "CUT_OUTER", r12)
+                for hole in part.interiors:
+                    _ring(msp, list(hole.coords)[:-1], "CUT_INNER", r12)
+        f = folder / (f"{stem}_S{sh.index + 1}.dxf" if multi else f"{stem}.dxf")
+        doc.saveas(str(f))
+        written.append(f)
     return written
