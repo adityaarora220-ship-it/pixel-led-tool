@@ -1,2 +1,5 @@
-"""Pixel LED channel-letter layout engine (border + fill) with LedEdit-ready DXF export."""
-__version__ = "0.1.0"
+"""Pixel LED Module Simulator by Aditya Arora - layout, module placement and nesting engine."""
+__version__ = "0.2.0"
+APP_NAME = "Pixel LED Module Simulator"
+APP_AUTHOR = "Aditya Arora"
+APP_TITLE = f"{APP_NAME} by {APP_AUTHOR}"
