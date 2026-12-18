@@ -1,3 +1,4 @@
+
 """Creates samples/sample_letters.dxf (bold letters with counters) for testing."""
 import sys
 from pathlib import Path
